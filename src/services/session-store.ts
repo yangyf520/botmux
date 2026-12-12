@@ -1364,6 +1364,13 @@ function importJsonStoreToSqlite(dbFp: string, jsonFp: string): number {
       insert.run(key, sessionStatusText(value), JSON.stringify(value));
     }
     tmp.exec('COMMIT');
+    // Release the INSERT before closing. bun:sqlite rejects close() with
+    // "database is locked" while a prepared statement is still alive, and this
+    // close sits ahead of the rename that publishes dbFp — throwing here leaves
+    // the store absent, so the `existsSync(db)` import gate repeats the same
+    // failure on every boot and the store is never created. node:sqlite has no
+    // explicit release; the optional call is a no-op there.
+    insert.finalize?.();
     tmp.close();
     for (const suffix of ['-journal', '-wal', '-shm']) {
       if (existsSync(`${tmpFp}${suffix}`)) {

@@ -93,6 +93,35 @@ export function indexTransaction<T>(db: DatabaseSyncLike, run: () => T): T {
   }
 }
 
+/** True when bun:sqlite refused a WAL store whose `-shm` sidecar is gone — the
+ *  normal state after the last writer checkpointed and closed. bun:sqlite reports
+ *  this on the FIRST statement of a read-only handle, not at open time, so any
+ *  retry has to wrap the statement too. */
+function isMissingShmOpenFailure(error: unknown): boolean {
+  return /unable to open database file/i.test(error instanceof Error ? error.message : String(error));
+}
+
+/** Validated read handle, retried on a write handle when the `-shm` sidecar is
+ *  missing. Validation stays INSIDE the retry: bun:sqlite opens lazily, so a
+ *  read-only handle over a sidecar-less WAL file succeeds at open and at BEGIN,
+ *  and only the first page-touching statement reports "unable to open database
+ *  file". Any other failure (foreign schema, corruption) is rethrown as-is. */
+function openValidatedReadHandle(path: string, busyTimeoutMs?: number): DatabaseSyncLike {
+  const open = (readOnly: boolean): DatabaseSyncLike => {
+    const reader = beginPinnedRead(
+      openDatabaseSyncOrThrow(path, readOnly ? { readOnly: true } : {}),
+      busyTimeoutMs,
+    );
+    try { validateIdentity(reader); return reader; }
+    catch (error) { try { reader.close(); } catch { /* handle already unusable */ } throw error; }
+  };
+  try { return open(true); }
+  catch (error) {
+    if (!isMissingShmOpenFailure(error)) throw error;
+    return open(false);
+  }
+}
+
 /** Read-only handles own a pinned read transaction, released by close(). */
 export function openTopicIndex(dataDir: string, options: { readOnly?: boolean; busyTimeoutMs?: number } = {}): DatabaseSyncLike {
   const path = topicIndexPath(dataDir);
@@ -120,17 +149,14 @@ export function openTopicIndex(dataDir: string, options: { readOnly?: boolean; b
   }
   if (!existsSync(path) || !lstatSync(path).isFile()) throw new TopicIndexError('topic_index_unavailable');
   if (options.readOnly) {
-    const reader = beginPinnedRead(openDatabaseSyncOrThrow(path, { readOnly: true }), options.busyTimeoutMs);
+    const reader = openValidatedReadHandle(path, options.busyTimeoutMs);
     try {
-      validateIdentity(reader);
       if (version(reader) !== SCHEMA_VERSION) throw new TopicIndexError('topic_index_schema_mismatch');
       return reader;
     } catch (error) { reader.close(); throw error; }
   }
   // Validate an existing file before any writable PRAGMA or permission change.
-  const reader = openDatabaseSyncOrThrow(path, { readOnly: true });
-  try { reader.exec('PRAGMA busy_timeout=5000'); validateIdentity(reader); }
-  finally { reader.close(); }
+  openValidatedReadHandle(path, 5000).close();
   const db = openDatabaseSyncOrThrow(path);
   try {
     db.exec('PRAGMA busy_timeout=30000');

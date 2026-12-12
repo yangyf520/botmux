@@ -38,6 +38,11 @@ export interface StatementLike {
   get(...params: unknown[]): unknown;
   run(...params: unknown[]): RunResult;
   all(...params: unknown[]): unknown[];
+  /** bun:sqlite only. Its `Database.close()` rejects with "database is locked"
+   *  while a prepared statement is still alive, so a caller that must publish
+   *  the file right after closing has to release the statement first. Node's
+   *  statements are GC-managed and need no equivalent, hence the optional call. */
+  finalize?(): void;
 }
 
 /** The synchronous DB handle both engines expose (the subset botmux uses). */
@@ -73,22 +78,61 @@ function isBunRuntime(): boolean {
  */
 function wrapBunDatabase(db: {
   exec(sql: string): void;
-  prepare(sql: string): { get(...p: unknown[]): unknown; run(...p: unknown[]): RunResult; all(...p: unknown[]): unknown[] };
+  prepare(sql: string): {
+    get(...p: unknown[]): unknown;
+    run(...p: unknown[]): RunResult;
+    all(...p: unknown[]): unknown[];
+    finalize?(): void;
+  };
   close(throwOnError?: boolean): void;
   readonly inTransaction: boolean;
 }): DatabaseSyncLike {
+  // bun:sqlite rejects close() while ANY prepared statement is still alive.
+  // Call sites prepare inline (`db.prepare(sql).get()`) and never hold the
+  // handle, so there is nothing for them to finalize; without this registry
+  // every such close() throws "database is locked" — including closes that sit
+  // ahead of publishing a file (session-store's JSON import, the topic index).
+  //
+  // Refs stay weak: a strong set would pin every statement (and its native
+  // handle) for the whole life of a long-lived connection like the daemon's
+  // session store, which prepares on every write.
+  const prepared = new Set<WeakRef<StatementLike>>();
   return {
     get inTransaction() { return db.inTransaction; },
     exec: (sql) => db.exec(sql),
     prepare: (sql) => {
       const stmt = db.prepare(sql);
-      return {
+      let finalized = false;
+      const handle: StatementLike = {
         get: (...params) => stmt.get(...params),
         run: (...params) => stmt.run(...params),
         all: (...params) => stmt.all(...params),
+        finalize: () => {
+          if (finalized) return;
+          finalized = true;
+          stmt.finalize?.();
+        },
       };
+      prepared.add(new WeakRef(handle));
+      return handle;
     },
-    close: () => db.close(true),
+    close: () => {
+      for (const ref of prepared) {
+        const handle = ref.deref();
+        if (!handle) continue;
+        try { handle.finalize?.(); } catch { /* already released */ }
+      }
+      prepared.clear();
+      try {
+        db.close(true);
+      } catch (error) {
+        // A statement whose wrapper was GC'd may not have released its native
+        // handle yet. close(false) finalizes the remainder instead of failing a
+        // caller that has no statement left to release itself.
+        if (!/locked|busy/i.test(error instanceof Error ? error.message : String(error))) throw error;
+        db.close(false);
+      }
+    },
   };
 }
 
