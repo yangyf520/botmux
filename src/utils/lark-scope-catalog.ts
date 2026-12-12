@@ -48,6 +48,11 @@ const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
   'im:chat',
   'im:chat:readonly',
   'im:message.group_msg:get_as_user',
+  // 私信代答读正文（get_as_user）与以本人身份发出（send_as_user）：飞书确有用户身份，
+  // 但要企业管理员审核版本，所以不进建 bot 的默认清单。少了第一个，搜索能命中而
+  // `GET /im/v1/messages/:id` 回 230027；少了第二个，草稿能出但发不出去。
+  'im:message.p2p_msg:get_as_user',
+  'im:message.send_as_user',
   'docs:document.comment:update',
   'docx:document.block:convert',
   'minutes:minutes.artifacts:read',

@@ -117,6 +117,7 @@ import { sessionCardSandboxMode } from '../../adapters/cli/sandbox-mode.js';
 import { buildClosedSessionCard } from '../../core/closed-session-card.js';
 import { cleanupSessionWorktree } from '../../core/session-worktree-cleanup.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION, handleSessionWorktreeCleanupAction } from './session-worktree-cleanup-card.js';
+import { DM_DRAFT_CARD_ACTION, applyDmDraftCardOp, buildDmDraftCard, isDmDraftCardOp } from './dm-inbox-card.js';
 import { recordCreatedWorktree } from '../../services/botmux-worktree-store.js';
 import { ttadkConfigModelChoices } from '../../setup/cli-selection.js';
 import { logger } from '../../utils/logger.js';
@@ -2419,6 +2420,47 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return { toast: { type: ok ? 'success' : 'error', content: ok
       ? value.choice === 'approve' ? '已授权本任务' : '已停止本任务的后续授权'
       : '仅发起人可在原话题的有效授权卡上操作。' } };
+  }
+
+  // 私信代答通知卡：卡片只带入站消息 id，点下去重新读台账与配置；「丢弃」与
+  // `/inbox drop` 共用 `applyDmDraftCardOp`，命令与卡片不会各写一份状态机。
+  if (value?.action === DM_DRAFT_CARD_ACTION && larkAppId) {
+    // 这张卡是「本人处理自己的草稿」：丢草稿、静音同事都直接改 owner 的台账与配置。
+    // 卡片可以被转发，所以比普通卡片收得更紧——团队/管理员代点不算，必须是本 bot 的 owner。
+    const owner = getOwnerOpenId(larkAppId);
+    if (!canOperate(larkAppId, undefined, operatorOpenId) || (owner && operatorOpenId !== owner)) {
+      return { toast: { type: 'error', content: '只有 owner 本人能处理代答草稿。' } };
+    }
+    if (!isDmDraftCardOp(value.op)) {
+      return { toast: { type: 'warning', content: '这个按钮已失效，用 /inbox list 重新看草稿。' } };
+    }
+    const key = typeof value.key === 'string' ? value.key : '';
+    const outcome = applyDmDraftCardOp(key, value.op);
+    if (!outcome.ok) {
+      return {
+        toast: {
+          type: outcome.reason === 'missing' ? 'warning' : 'error',
+          content: outcome.reason === 'missing'
+            ? '这条草稿已经处理过了。'
+            : '写入失败（台账或配置没落盘），请查 daemon 日志。',
+        },
+      };
+    }
+    const state = value.op === 'ack'
+      ? 'acked'
+      : value.op === 'pause' || outcome.pausedPeer ? 'paused' : 'dropped';
+    return {
+      card: {
+        type: 'raw',
+        data: JSON.parse(buildDmDraftCard({
+          senderLabel: outcome.senderLabel ?? outcome.sender ?? '',
+          inbound: outcome.inbound ?? '',
+          whenText: new Date(outcome.draftTs ?? Date.now()).toLocaleString('zh-CN', { hour12: false }),
+          key,
+          state,
+        })),
+      },
+    };
   }
 
   if (

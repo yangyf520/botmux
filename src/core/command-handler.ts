@@ -5878,6 +5878,33 @@ export async function handleCommand(
         break;
       }
 
+      // 私信代答：开关、白名单与代发（设计留档在 `.qoder/docs/2026-12-10-dm-agent-reply.md`，本地文件不进提交）。
+      // 它操作的是 **owner 本人** 的用户态授权与台账，因此权限比 canOperate 更窄——
+      // 只有 getOwnerOpenId 命中的那个人能使，非 owner 连名单都看不到。
+      case '/inbox': {
+        const appId = larkAppId ?? ds?.larkAppId;
+        if (!appId) {
+          await sessionReply(rootId, t('cmd.config.no_bot', undefined, loc));
+          break;
+        }
+        const ownerOpenId = getOwnerOpenId(appId);
+        if (!ownerOpenId || message.senderId !== ownerOpenId) {
+          await sessionReply(rootId, t('cmd.inbox.owner_only', undefined, loc));
+          break;
+        }
+        const { handleInboxCommand } = await import('../im/lark/inbox-command.js');
+        await handleInboxCommand({
+          raw: message.content.replace(/^\/inbox\s*/i, ''),
+          larkAppId: appId,
+          ownerOpenId,
+          // 命令面回显同事私信原文，只许在 owner↔bot 的单聊里用（命令模块内按 p2p 判定）。
+          chatType: ds?.chatType ?? message.chatType,
+          reply: async text => { await sessionReply(rootId, text); },
+        });
+        logger.info(`[${logTag}] Inbox command handled`);
+        break;
+      }
+
       case '/skills': {
         const appId = larkAppId ?? ds?.larkAppId;
         if (!appId) {

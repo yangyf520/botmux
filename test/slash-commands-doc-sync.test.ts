@@ -35,6 +35,12 @@ const readDoc = (loc: 'en' | 'zh') => readFileSync(docPath(loc), 'utf8');
 const ALIAS_EXEMPT = new Set(['/g', '/slash', '/disconnect']);
 
 /**
+ * 自用命令:只在本地 fleet 跑、不提交开源,所以 docs-site 那两份对外手册不写它。
+ * 这里显式登记而不是往文档里塞一段没人看的说明;每一项都得是刻意不写,别拿它掩盖真漏写。
+ */
+const SELF_USE_COMMANDS = new Set(['/inbox']);
+
+/**
  * adapter 默认透传命令的真源:遍历所有 CLI adapter 的 defaultPassthroughCommands。
  * 传 mock 路径避免 eager probe(见 cli-adapters.test.ts 同款用法)。这样新 adapter
  * 加默认命令、或改了 /goal,guard 自动跟着变红,不靠手抄。
@@ -83,7 +89,7 @@ describe('slash-commands doc ↔ code 对齐', () => {
     ...PASSTHROUGH_COMMANDS,
     ...adapterDefaultPassthrough(),
     ...PREROUTING_COMMANDS,
-  ];
+  ].filter(cmd => !SELF_USE_COMMANDS.has(cmd));
 
   for (const loc of ['en', 'zh'] as const) {
     it(`${loc}/slash-commands.md 覆盖所有代码里的命令`, () => {
@@ -120,7 +126,7 @@ describe('飞书原生命令面板清单 ↔ 文档', () => {
   for (const loc of ['en', 'zh'] as const) {
     it(`${loc}/slash-commands.md 覆盖原生面板候选清单，并说明两个可选权限`, () => {
       const doc = readDoc(loc);
-      const missing = [...catalogNames].filter(cmd => !docMentions(doc, cmd));
+      const missing = [...catalogNames].filter(cmd => !SELF_USE_COMMANDS.has(cmd) && !docMentions(doc, cmd));
       expect(missing, `${loc} 文档缺这些原生面板命令`).toEqual([]);
       for (const scope of APP_SLASH_COMMAND_SCOPES) expect(doc).toContain(scope);
     });

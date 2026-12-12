@@ -103,6 +103,40 @@ import {
   markListenerPreflightPending, markListenerPreflightRejected, _resetCacheForTest as _resetSeenMessagesForTest,
 } from '../../services/seen-message-store.js';
 import {
+  DM_INBOX_FETCH_LIMIT,
+  DM_INBOX_POLL_INTERVAL_MS,
+  DM_SEARCH_MAX_PAGES,
+  type DmSearchFailureState,
+  buildDmInboxAttachmentListenerMatch,
+  buildDmInboxListenerMatch,
+  collectOwnerDirectMessageRefs,
+  dmInboxEventShape,
+  planDmDraftBatches,
+  dmSearchRemediation,
+  fetchDmChatContext,
+  fetchOwnerDirectMessageText,
+  formatDmInboxContext,
+  matchDmDenyTopic,
+  nextDmSearchFailure,
+  dmAutoOffReached,
+  dmSandboxVerdict,
+  dmScanCursorNext,
+  formatDmPeer,
+  inDmQuietHours,
+  pendingDmDraftReminders,
+  planDmInboxDispatch,
+  resolveDmInboxWindow,
+  resolveDmOwnerAccessToken,
+  selectDmInboxCandidates,
+} from './dm-inbox-owner.js';
+import { sendDmDraftCard } from './dm-inbox-card.js';
+import {
+  appendDmAgentReplyLedger,
+  readDmAgentReplyLedger,
+  readDmAgentReplySettings,
+  updateDmAgentReplySettings,
+} from '../../services/dm-agent-reply-store.js';
+import {
   acquireReverifySlot,
   contentHasMentionPlaceholder,
   mentionPlaceholdersSettled,
@@ -4978,6 +5012,458 @@ async function dispatchPolledMessageListenerMatch(input: {
     chatType: 'group',
     larkAppId: input.larkAppId,
   }), undefined, input.match.preflight ? { signal: input.signal } : undefined);
+}
+
+/**
+ * 轮询每 60s 一拍。链路没跑起来（开关开着却因“没 owner / 没授权”一动不动）与
+ * 链路在跑却没命中，在飞书里看上去一模一样：都是“什么都没发生”。所以把状态（在跑 /
+ * 搜不通 / 取不到正文 / 命中全是本人发言）各提升一条 INFO，每 bot 每进程一次，不刷日志。
+ */
+const dmInboxNoticeShown = new Set<string>();
+
+function noticeDmInboxOnce(larkAppId: string, key: string, text: string): void {
+  const mark = `${larkAppId}:${key}`;
+  if (dmInboxNoticeShown.has(mark)) return;
+  dmInboxNoticeShown.add(mark);
+  logger.info(text);
+}
+
+/** 搜索失败的进程内累计（按 bot 分开），节流规则见 {@link nextDmSearchFailure}。 */
+const dmSearchFailure = new Map<string, DmSearchFailureState>();
+
+/**
+ * 私信代答轮询 —— 把新私信转述进 owner 与本 bot 的单聊，由既有链路产出草稿。
+ *
+ * 只借派发段（合成入站 → `listenerRoutingContext` → `dispatchHumanMessageViaHandlers`），
+ * 会话创建、CLI 灌入、卡片回复全部沿用。回显落点是 owner↔bot 会话而不是同事单聊：bot 不在
+ * 后者里，往那边回会撞 230002。把草稿以本人身份发出去是 `/inbox send` 的人工触发。
+ *
+ * 去重位点只在「正文取回来之后」：取不回就**不 claim**，下一轮同一重叠窗口还会命中它。
+ * 一旦先 claim 再取正文，失败的那条会被去重表吞掉 8 小时，变成永久漏。
+ */
+async function pollDmInboxOnce(larkAppId: string, handlers: EventHandlers): Promise<void> {
+  const settings = readDmAgentReplySettings();
+  // 名单为空一律不动：代答是显式授权能力，配置缺失不能变成「全答」。
+  if (!settings.enabled || settings.whitelist.length === 0) return;
+  const bot = getBot(larkAppId) as BotState | undefined;
+  if (!bot) return;
+  // carrierBot 填的是 larkAppId：BotConfig 本身没有独立的 id/name 字段，一台机器多个 bot 时靠它限定只在承载 bot 上跑。
+  if (settings.carrierBot && settings.carrierBot !== larkAppId) return;
+  // 草稿会话的安全边界：bot 没开沙盒时，同事私信（不可信输入）驱动的回复会跑在一个
+  // 拿着本机文件权限的会话里。默认 fail closed，显式放行才继续。
+  const sandboxVerdict = dmSandboxVerdict(bot.config.sandbox, settings.allowUnsandboxed);
+  if (sandboxVerdict === 'refused') {
+    noticeDmInboxOnce(
+      larkAppId,
+      'sandbox-off',
+      `[dm-inbox:${larkAppId}] 代答已暂停：承载会话的 bot 没开沙盒（同事私信是不可信输入）。`
+      + '给代答单独配一个开了沙盒的 bot（carrierBot），或临时发 /inbox unsafe allow 显式放行',
+    );
+    return;
+  }
+  // 定时自关闭：到点先落盘关掉开关，再告知一次。落盘是必须的——否则每条轮询都会重复触发，
+  // 重启后也还是「已到期但没关」。
+  if (dmAutoOffReached(Math.floor(Date.now() / 1000), settings.expiresAtSec)) {
+    updateDmAgentReplySettings({ enabled: false, expiresAtSec: 0 });
+    noticeDmInboxOnce(
+      larkAppId,
+      `auto-off-${settings.expiresAtSec}`,
+      `[dm-inbox:${larkAppId}] 定时自关闭已到期，代答已停止；要继续用请重新 /inbox on`,
+    );
+    return;
+  }
+  // 静默时段：整轮跳过，且**不推进**扫描点——恢复后 `resolveDmInboxWindow` 会从这里往回补，
+  // 夜深那几条私信不会因为「不打扰」而永久丢掉。
+  if (inDmQuietHours(Date.now(), settings.quietStartMin, settings.quietEndMin)) {
+    noticeDmInboxOnce(
+      larkAppId,
+      `quiet-${settings.quietStartMin}-${settings.quietEndMin}`,
+      `[dm-inbox:${larkAppId}] 处于静默时段 ${settings.quietStartMin}-${settings.quietEndMin}（分钟），不轮询；结束后从上次扫描点补扫`,
+    );
+    return;
+  }
+  const ownerOpenId = getOwnerOpenId(larkAppId);
+  if (!ownerOpenId) {
+    noticeDmInboxOnce(larkAppId, 'no-owner', `[dm-inbox:${larkAppId}] 代答已开启但本 bot 没解析到 owner 身份，轮询不动作`);
+    return;
+  }
+  const accessToken = await resolveDmOwnerAccessToken(larkAppId, ownerOpenId);
+  if (!accessToken) {
+    noticeDmInboxOnce(
+      larkAppId,
+      'no-token',
+      `[dm-inbox:${larkAppId}] 代答已开启但还没有可用的用户授权，在飞书里发：${dmSearchRemediation()}`,
+    );
+    return;
+  }
+
+  const { sinceSec, untilSec, resumed } = resolveDmInboxWindow({
+    nowMs: Date.now(),
+    lastScanSec: settings.lastScanSec,
+  });
+  if (resumed) {
+    logger.info(
+      `[dm-inbox:${larkAppId}] 距上次扫描有空档（上次到 ${settings.lastScanSec}），本轮回溯到 ${sinceSec} 补扫 `
+      + `（窗口 ${untilSec - sinceSec}s，最多补 24 小时）`,
+    );
+  }
+  // 启动行也只报一次：链路全绿时轮询不产生任何日志，人分不清「这 10 分钟确实没人发私信」
+  // 和「开关根本没跑起来」——两者在飞书里看上去一模一样。
+  noticeDmInboxOnce(
+    larkAppId,
+    'polling',
+    `[dm-inbox:${larkAppId}] 轮询在跑 interval=${DM_INBOX_POLL_INTERVAL_MS}ms 名单 ${settings.whitelist.length} 人 `
+    + `窗口 ${untilSec - sinceSec}s（只代答名单内别人发来的私信）`,
+  );
+  const searched = await collectOwnerDirectMessageRefs({ larkAppId, ownerOpenId, sinceSec, untilSec }, { accessToken });
+  if (!searched.ok) {
+    if (searched.kind === 'scope' || searched.kind === 'auth') {
+      logger.warn(
+        `[dm-inbox:${larkAppId}] 读侧授权不可用（${searched.kind}），请重新授权：${searched.remediation ?? searched.detail ?? ''}`,
+      );
+    } else {
+      logger.debug(`[dm-inbox:${larkAppId}] search failed kind=${searched.kind} code=${searched.code ?? '-'} ${searched.detail ?? ''}`);
+      // 每个进程只报一次的话，后面同码的失败全被吞掉，日志里只剩第一条，看上去像早就好了。
+      // 改成「错误码变化立刻报、同码按 10 分钟节流重报」，并带上连续失败轮数。
+      const nowMs = Date.now();
+      const { state, notice } = nextDmSearchFailure(
+        dmSearchFailure.get(larkAppId),
+        `${searched.kind}-${searched.code ?? '-'}`,
+        nowMs,
+      );
+      dmSearchFailure.set(larkAppId, state);
+      if (notice) {
+        const downMin = Math.max(1, Math.round((nowMs - state.sinceMs) / 60_000));
+        logger.info(
+          `[dm-inbox:${larkAppId}] 私信搜索未通过（kind=${searched.kind} code=${searched.code ?? '-'} ${searched.detail ?? ''}），`
+          + `已连续失败 ${state.streak} 轮 / ${downMin} 分钟，当前收不到新私信`,
+        );
+        // 只写日志没人会去翻：同一条提醒按 {@link nextDmSearchFailure} 的节流窗推一次到 owner 私聊。
+        void sendUserMessageReceipt(
+          larkAppId,
+          ownerOpenId,
+          `私信代答搜索已连续失败 ${state.streak} 轮（${downMin} 分钟），现在收不到新私信。`
+          + `错误：${searched.kind}/${searched.code ?? '-'}`
+          + (searched.remediation ? `；需要重新授权：${searched.remediation}` : '。'),
+        ).catch(() => {});
+      }
+    }
+    return;
+  }
+  // 扫描点的推进放在候选筛完之后（见下方），这里先不写：翻页或单轮上限留下的那批还得靠
+  // 同一个扫描点续扫。
+  // 恢复必须明确报一次：只报失败的话，日志末尾永远停在失败，读日志的人会以为一直坏着。
+  const searchFailure = dmSearchFailure.get(larkAppId);
+  if (searchFailure) {
+    dmSearchFailure.delete(larkAppId);
+    logger.info(`[dm-inbox:${larkAppId}] 私信搜索已恢复，此前连续失败 ${searchFailure.streak} 轮（最后错误 ${searchFailure.key}）`);
+  }
+  // 翻到上限仍有 more：实测 2 天窗回扫时首页就是 100+ 条（绝大多数是本人发出的），所以这不是理论分支。
+  // 不报“剩下会排队到下一轮”：翻页永远从最新的一页起，前面的名额会被已处理过的命中占满，
+  // 更旧的那批在滑出时间窗前可能根本轮不到——得告诉人是会漏，而不是只是慢。
+  if (searched.hasMore) {
+    noticeDmInboxOnce(
+      larkAppId,
+      'search-overflow',
+      `[dm-inbox:${larkAppId}] 本轮命中已翻满 ${DM_SEARCH_MAX_PAGES} 页仍未取完，更旧的一批没读到；`
+      + '它们滑出时间窗前不会被代答（把回溯窗调小或分批补答）',
+    );
+  }
+
+  const selected = selectDmInboxCandidates({
+    refs: searched.refs,
+    whitelist: settings.whitelist,
+    ownerOpenId,
+    isClaimed: messageId => hasClaimedMessage(larkAppId, messageId),
+    paused: settings.pausedPeers ?? [],
+  });
+  if (selected.skippedSelf > 0) {
+    // 命中里全是自己发出去的话时，「开了开关却没有草稿」是看不出来原因的。按进程去重报
+    // 一次（本人发言很常见，每轮都报会刷屏）。
+    noticeDmInboxOnce(
+      larkAppId,
+      'self-sent',
+      `[dm-inbox:${larkAppId}] 本轮 ${selected.skippedSelf} 条命中是你本人发出的消息，不代答；`
+      + '名单里请填同事的邮箱 / 手机号 / ou_',
+    );
+  }
+  if (selected.skippedNonWhitelist > 0) {
+    // 名单外的人发来私信是最常见的「开了却没反应」：不出草稿，也不留任何痕迹。
+    // 同样按进程报一次，免得陌生人的私信把这行刷成噪音。
+    noticeDmInboxOnce(
+      larkAppId,
+      'non-whitelist',
+      `[dm-inbox:${larkAppId}] 本轮 ${selected.skippedNonWhitelist} 条私信来自名单外，未代答（名单 ${settings.whitelist.length} 人）；`
+      + '要代答请发 /inbox on <邮箱|手机号|ou_…>',
+    );
+  }
+  if (selected.truncated > 0) {
+    logger.info(`[dm-inbox:${larkAppId}] 单轮上限 ${DM_INBOX_FETCH_LIMIT} 条，${selected.truncated} 条留到下一轮同窗口补齐`);
+  }
+  // 扫描点推进到本轮右端：daemon 重启、机器睡眠之后下一轮从这里续上，而不是只回看最近
+  // 600 秒把中间那段永久漏掉。有没读完的就先不推进（判据见 {@link dmScanCursorNext}）。
+  const nextScanSec = dmScanCursorNext({
+    lastScanSec: settings.lastScanSec,
+    untilSec,
+    hasMore: searched.hasMore,
+    truncated: selected.truncated,
+  });
+  if (nextScanSec !== undefined) updateDmAgentReplySettings({ lastScanSec: nextScanSec });
+
+  // 引导只跑一次：本轮内后面命中的消息复用同一个落点，否则每条都会再发一遍开场 提醒。
+  let echoChatId = settings.ownerDmChatId;
+
+  // 先把本轮所有命中的正文取回来并定计划：碎片合并要看到后面几条才知道并到哪一批。
+  const prepared: Array<{
+    ref: (typeof selected.picked)[number];
+    plan: Exclude<ReturnType<typeof planDmInboxDispatch>, { kind: 'skip' }>;
+  }> = [];
+  for (const ref of selected.picked) {
+    const fetched = await fetchOwnerDirectMessageText({ larkAppId, ownerOpenId, messageId: ref.messageId }, { accessToken });
+    if (!fetched.ok) {
+      // 取不回正文不 claim（下一轮同一窗口还会命中），但也不能什么都不说：实测本步
+      // 缺少 `im:message.p2p_msg:get_as_user` 时回 230027，搜索一路正常、台账零条目、
+      // 日志只行 debug —— 整条代答静默空转。按「分类 + 错误码」去重各报一次。
+      logger.debug(`[dm-inbox:${larkAppId}] read failed kind=${fetched.kind} code=${fetched.code ?? '-'} ${fetched.detail ?? ''}`);
+      noticeDmInboxOnce(
+        larkAppId,
+        `read-fail-${fetched.kind}-${fetched.code ?? '-'}`,
+        `[dm-inbox:${larkAppId}] 私信正文取不到（kind=${fetched.kind} code=${fetched.code ?? '-'} ${fetched.detail ?? ''}），`
+        + (fetched.remediation ? `请重新授权：${fetched.remediation}` : '当前无法代答'),
+      );
+      continue;
+    }
+    const plan = planDmInboxDispatch({
+      msgType: fetched.msgType,
+      text: fetched.text,
+      rawContent: fetched.rawContent,
+      resources: fetched.resources,
+    });
+    if (plan.kind === 'skip') {
+      // 卡片、语音、视频这类既没有纯文本也没有可下载的图/文，本轮不代答；但确实处理过了，
+      // 该 claim 就 claim，别每轮重取。
+      if (claimMessageOnce(larkAppId, ref.messageId)) {
+        appendDmAgentReplyLedger({
+          ts: Date.now(),
+          sender: ref.senderId ?? '',
+          inbound: plan.label,
+          confirmed: false,
+          result: 'skipped',
+          messageId: ref.messageId,
+          ...(ref.chatId ? { dmChatId: ref.chatId } : {}),
+        });
+      }
+      continue;
+    }
+    // 禁答清单命中就转人工：不出草稿，但要让 owner 知道「这条我看见过、我没答」，
+    // 否则与「根本没扫到」在飞书里完全一样。
+    const denyHit = matchDmDenyTopic(
+      plan.kind === 'attachment' ? plan.observedText : plan.text,
+      settings.denyTopics,
+    );
+    if (denyHit) {
+      if (claimMessageOnce(larkAppId, ref.messageId)) {
+        appendDmAgentReplyLedger({
+          ts: Date.now(),
+          sender: ref.senderId ?? '',
+          inbound: plan.kind === 'attachment' ? plan.observedText : plan.text,
+          confirmed: false,
+          result: 'declined',
+          messageId: ref.messageId,
+          ...(ref.chatId ? { dmChatId: ref.chatId } : {}),
+          error: `deny:${denyHit}`,
+        });
+        void sendUserMessageReceipt(
+          larkAppId, ownerOpenId,
+          `有一条私信涉及「${denyHit}」，按禁答清单没有代答，请你本人回。`,
+        ).catch(() => {});
+      }
+      continue;
+    }
+    prepared.push({ ref, plan });
+  }
+
+  // 碎片合并：同一单聊里连着发的几条文字消息并成一份草稿（最多 DM_INBOX_MERGE_MAX 条），
+  // 否则会替本人连发两三句半截话。附件、不同的人、不连续的都各自单独一份。
+  const planByMessageId = new Map(prepared.map(item => [item.ref.messageId, item.plan]));
+  const textByMessageId = new Map(prepared.map(item => [
+    item.ref.messageId,
+    item.plan.kind === 'attachment' ? item.plan.observedText : item.plan.text,
+  ]));
+  const batches = planDmDraftBatches(prepared.map(item => ({
+    ref: item.ref,
+    kind: item.plan.kind === 'attachment' ? 'attachment' as const : 'text' as const,
+  })));
+
+  for (const batch of batches) {
+    if (!echoChatId) {
+      echoChatId = await ensureDmInboxEchoChat(larkAppId, ownerOpenId);
+    }
+    if (!echoChatId) {
+      logger.warn(`[dm-inbox:${larkAppId}] 草稿回显会话未建立，本轮剩下的留到下一轮`);
+      return;
+    }
+    // 逐条占位：合并批次里只要有一部分上一轮已经发过，剩下的仍然要出草稿。
+    const claimed = batch.refs.filter(item => claimMessageOnce(larkAppId, item.messageId));
+    if (claimed.length === 0) continue;
+    const anchor = claimed[claimed.length - 1];
+    const anchorPlan = planByMessageId.get(anchor.messageId);
+    if (!anchorPlan) continue;
+    const mergedText = claimed
+      .map(item => textByMessageId.get(item.messageId) ?? '')
+      .filter(Boolean)
+      .join('\n\n');
+    // 只有孤立的一句时，`嗯呢`、`预算` 这类短句只能靠猜：实测草稿会空到只剩一个 `👌`，
+    // 或者一律退回「这条我需要自己回」。补上同会话里这条之前的几句；取不到就退回只看这一条。
+    const context = formatDmInboxContext(await fetchDmChatContext({
+      larkAppId,
+      ownerOpenId,
+      chatId: claimed[0].chatId ?? '',
+      beforeSec: claimed[0].createTimeSec,
+    }, { accessToken }));
+    const senderId = claimed[0].senderId ?? anchor.messageId;
+    // 附件得带飞书给的真实消息体，下游才会把文件下下来；listener 在那之后才覆盖
+    // `parsed.content`，所以指令位仍然只来自 match.prompt。形状选择见 {@link dmInboxEventShape}。
+    const shape = dmInboxEventShape(anchorPlan, senderId, mergedText);
+    await dispatchHumanMessageViaHandlers(larkAppId, handlers, listenerRoutingContext({
+      // sender 归一到 owner 本人：真实发送者只进 prompt。身份位填成同事会让下游
+      // canTalk / owner 判定拿一个不在本会话里的 ou_ 去决策。附件下载的用户令牌兜底也取
+      // 这个身份，而只有 owner 能看到同事发来的私信。
+      data: larkReceiveEventFromHistoryMessage({
+        message_id: anchor.messageId,
+        chat_id: echoChatId,
+        chat_type: 'p2p',
+        msg_type: shape.msgType,
+        content: shape.content,
+        create_time: String((anchor.createTimeSec ?? Math.floor(Date.now() / 1000)) * 1000),
+        sender: { id: ownerOpenId, id_type: 'open_id', sender_type: 'user' },
+      }, echoChatId, 'p2p'),
+      // 同事原文只进 messageText（框架转义后进 trusted="false"），可信位只有口径 + 飞书给出的发件人 id。
+      match: anchorPlan.kind === 'attachment'
+        ? buildDmInboxAttachmentListenerMatch({
+          senderId,
+          msgType: anchorPlan.msgType,
+          messageId: anchor.messageId,
+          observedText: anchorPlan.observedText,
+          ...(context ? { context } : {}),
+        })
+        : buildDmInboxListenerMatch({
+          senderId,
+          text: mergedText,
+          msgType: 'text',
+          messageId: anchor.messageId,
+          ...(context ? { context } : {}),
+        }),
+      chatId: echoChatId,
+      messageId: anchor.messageId,
+      chatType: 'p2p',
+      larkAppId,
+    }));
+    // 写盘失败要说出来：这条入站已被认领，草稿台账没了就既列不出来也发不出去，
+    // 静默吞掉等于「本人以为处理过了」。卡片照发，至少会话里还能看到草稿回显。
+    if (!appendDmAgentReplyLedger({
+      ts: Date.now(),
+      sender: claimed[0].senderId ?? '',
+      inbound: mergedText,
+      confirmed: false,
+      result: 'drafted',
+      messageId: anchor.messageId,
+      ...(anchor.chatId ? { dmChatId: anchor.chatId } : {}),
+    })) {
+      logger.warn(
+        `[dm-inbox:${larkAppId}] 草稿台账写盘失败，这条私信已认领但列表里看不到：msg=${anchor.messageId.substring(0, 12)}`,
+      );
+    }
+    // 通知卡只是便道：发送失败不回滚草稿，也不影响下一轮处理。
+    await sendDmDraftCard(larkAppId, ownerOpenId, {
+      senderLabel: formatDmPeer(senderId, settings.peerLabels),
+      inbound: mergedText,
+      whenText: new Date().toLocaleString('zh-CN', { hour12: false }),
+      key: anchor.messageId,
+    }).catch((err: unknown) => logger.debug(
+      `[dm-inbox:${larkAppId}] 草稿通知卡发送失败，${err instanceof Error ? err.message : String(err)}`,
+    ));
+    logger.info(
+      `[dm-inbox:${larkAppId}] drafted chat=${echoChatId.substring(0, 12)} msg=${anchor.messageId.substring(0, 12)} `
+      + `sender=${senderId.substring(0, 12)}${claimed.length > 1 ? ` merged=${claimed.length}` : ''}`,
+    );
+  }
+}
+
+/**
+ * 草稿回显的落点。没记录就先发一条提醒，从发送回执里拿到 owner↔bot 的单聊号并落盘——
+ * 这是主干已有的能力（`sendUserMessageReceipt` 回 `chat_id`），不需要 p2p 建会话接口。
+ */
+/**
+ * 心跳提醒：草稿放了 `remindAfterMin` 分钟还没处理，就再发一张通知卡。
+ *
+ * 独立于轮询的原因是它只依赖台账与本机配置：沙盒拒绝轮询时既有草稿仍在待办。
+ * 静默时段、定时自关闭、开关关闭时一律不发——提醒也是打扰，不该绕开这些闸。
+ * 每份草稿最多一次（`reminded` 行按入站 id 去重）。
+ */
+async function remindDmDraftsOnce(larkAppId: string): Promise<void> {
+  const settings = readDmAgentReplySettings();
+  if (!settings.enabled || settings.whitelist.length === 0) return;
+  if (settings.carrierBot && settings.carrierBot !== larkAppId) return;
+  if (!settings.remindAfterMin) return;
+  if (dmAutoOffReached(Math.floor(Date.now() / 1000), settings.expiresAtSec)) return;
+  if (inDmQuietHours(Date.now(), settings.quietStartMin, settings.quietEndMin)) return;
+  const ownerOpenId = getOwnerOpenId(larkAppId);
+  if (!ownerOpenId) return;
+  const due = pendingDmDraftReminders(
+    readDmAgentReplyLedger(),
+    Date.now(),
+    settings.remindAfterMin,
+  ).slice(0, 5);
+  for (const draft of due) {
+    if (!draft.messageId) continue;
+    try {
+      // `remind` 用途：与首卡分开幂等键，否则同一条草稿的提醒会被飞书当成重复请求吞掉
+      // （1 小时内同 uuid 直接回原 messageId），本地却照记 `reminded`。
+      await sendDmDraftCard(larkAppId, ownerOpenId, {
+        senderLabel: formatDmPeer(draft.sender, settings.peerLabels),
+        inbound: draft.inbound,
+        whenText: new Date(draft.ts).toLocaleString('zh-CN', { hour12: false }),
+        key: draft.messageId,
+      }, 'remind');
+    } catch (err) {
+      // 发不出去就不记 `reminded`：下一轮还会再试，总比「记成提醒过了却没人看见」好。
+      logger.debug(`[dm-inbox:${larkAppId}] 心跳提醒发送失败：${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    // 发卡是慢路径（网络），等它的这段时间里本人可能已经点了「已知」或把草稿发掉了。
+    // 收口了就不再补一行 `reminded`，免得把已处理的说成「还提醒过」。
+    const stillDue = pendingDmDraftReminders(
+      readDmAgentReplyLedger(),
+      Date.now(),
+      settings.remindAfterMin,
+    ).some(entry => entry.messageId === draft.messageId);
+    if (!stillDue) continue;
+    if (!appendDmAgentReplyLedger({
+      ts: Date.now(),
+      sender: draft.sender,
+      inbound: draft.inbound,
+      confirmed: false,
+      result: 'reminded',
+      sourceMessageId: draft.messageId,
+    })) {
+      // 写失败只是下一轮多发一张提醒卡（uuid 相同，飞书侧仍会幂等），但日志里要留痕。
+      logger.warn(`[dm-inbox:${larkAppId}] 心跳提醒已发出但 reminded 未写盘：msg=${draft.messageId.substring(0, 12)}`);
+    }
+  }
+}
+
+async function ensureDmInboxEchoChat(larkAppId: string, ownerOpenId: string): Promise<string | undefined> {
+  try {
+    const receipt = await sendUserMessageReceipt(
+      larkAppId, ownerOpenId, '私信代答已开启，新私信的草拟回复会发到这个会话；确认后回 /inbox send <编号> 以你本人身份发出。',
+    );
+    if (receipt.chatId) updateDmAgentReplySettings({ ownerDmChatId: receipt.chatId });
+    return receipt.chatId;
+  } catch (err) {
+    logger.warn(`[dm-inbox:${larkAppId}] echo chat bootstrap failed: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
 }
 
 /**
@@ -9941,6 +10427,8 @@ export function createLarkEventDispatcherRuntime(
   let unregisterLarkDomainConnection: (() => void) | undefined;
   let listenerPollInFlight = false;
   let listenerPollTimer: NodeJS.Timeout | undefined;
+  let dmInboxPollInFlight = false;
+  let dmInboxPollTimer: NodeJS.Timeout | undefined;
   let initialListenerPollTimer: NodeJS.Timeout | undefined;
   let pendingTransportReady: {
     leadershipSignal: AbortSignal;
@@ -10147,6 +10635,42 @@ export function createLarkEventDispatcherRuntime(
     });
   };
 
+  const stopDmInboxPoll = (): void => {
+    if (!dmInboxPollTimer) return;
+    clearInterval(dmInboxPollTimer);
+    dmInboxPollTimer = undefined;
+  };
+
+  /**
+   * 私信代答轮询。默认关闭（settings.enabled=false 时 pollDmInboxOnce 直接 return），
+   * 但节拍比群监听宽：重叠窗口要够宽才兜得住官方未承诺的索引可见延迟。
+   *
+   * 必须能在两种模式下都起来：非 durable-primary 由 connect() 直接起；
+   * durable-primary 下 connect() 在建连后就早退，轮询只能挂在 leadership 信号上，
+   * 失主即停——否则要么永不轮询，要么多副本同时搜同一批私信重复代答。
+   */
+  const startDmInboxPoll = (signal?: AbortSignal): void => {
+    if (signal?.aborted || dmInboxPollTimer) return;
+    dmInboxPollTimer = setInterval(() => {
+      // 提醒排在轮询闸之前：轮询忙（上一个 tick 还没跑完）时不该连带把这一拍的提醒吞掉，
+      // 两者一个碰网络、一个只读台账，互不占用。
+      void remindDmDraftsOnce(larkAppId)
+        .catch(err => logger.debug(`[dm-inbox:${larkAppId}] 心跳提醒失败：${err instanceof Error ? err.message : String(err)}`));
+      if (dmInboxPollInFlight) return;
+      dmInboxPollInFlight = true;
+      void pollDmInboxOnce(larkAppId, handlers)
+        .catch(err => logger.error(`[dm-inbox:${larkAppId}] poll failed: ${err instanceof Error ? err.message : String(err)}`))
+        .finally(() => { dmInboxPollInFlight = false; });
+    }, DM_INBOX_POLL_INTERVAL_MS);
+    dmInboxPollTimer.unref();
+    if (!signal) return;
+    const onAbort = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      stopDmInboxPoll();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  };
+
   const connect = (): LarkConnection => {
     if (wsClient) return wsClient;
     const connectionBot = getBot(larkAppId) as BotState | undefined;
@@ -10167,6 +10691,7 @@ export function createLarkEventDispatcherRuntime(
         .finally(() => { listenerPollInFlight = false; });
     }, MESSAGE_LISTENER_POLL_INTERVAL_MS);
     listenerPollTimer.unref();
+    if (!runtimeOptions.enqueuePrimary) startDmInboxPoll();
     const listenerBot = getBot(larkAppId) as BotState | undefined;
     const hasListenerBackfill = listenerBot?.config.globalMessageListener?.enabled === true
       || (!!listenerBot && enabledMessageListenerChatIds(listenerBot).length > 0);
@@ -10196,6 +10721,7 @@ export function createLarkEventDispatcherRuntime(
       ? beginPrimaryRecovery(input.signal, Promise.resolve(), true)
       : armPrimaryTransportRecovery(input.signal);
     const client = connect();
+    if (runtimeOptions.enqueuePrimary) startDmInboxPoll(input.signal);
     return { client, ready };
   };
 
@@ -10209,6 +10735,7 @@ export function createLarkEventDispatcherRuntime(
       pendingTransportReady = undefined;
       primaryTransportReady = false;
       if (listenerPollTimer) clearInterval(listenerPollTimer);
+      stopDmInboxPoll();
       if (initialListenerPollTimer) clearTimeout(initialListenerPollTimer);
       listenerPollTimer = undefined;
       initialListenerPollTimer = undefined;

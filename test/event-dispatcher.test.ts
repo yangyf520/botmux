@@ -309,6 +309,19 @@ vi.mock('../src/services/p2p-force-topic-store.js', () => ({
   recordP2pForceTopicRoot: (...args: any[]) => mockRecordP2pForceTopicRoot(...(args as [string, string, string])),
 }));
 
+/**
+ * 私信代答轮询的节拍断言口。本文件其余用例不碰这个 store；默认返回「未开启」，
+ * 让 pollDmInboxOnce 在读配置这一步就早退，从而把「定时器有没有拍」和后续网络行为解耦。
+ */
+const dmAgentReplyReadMock = vi.hoisted(() => vi.fn(() => ({ enabled: false, whitelist: [] })) as () => {
+  enabled: boolean;
+  whitelist: string[];
+});
+vi.mock('../src/services/dm-agent-reply-store.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/services/dm-agent-reply-store.js')>(),
+  readDmAgentReplySettings: () => dmAgentReplyReadMock(),
+}));
+
 // Capture the registered event handlers from EventDispatcher.register()
 let capturedHandlers: Record<string, Function> = {};
 let capturedWsClientOptions: Record<string, any> | undefined;
@@ -344,6 +357,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 // ─── Imports (must be after mocks) ──────────────────────────────────────────
 
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
+import { DM_INBOX_POLL_INTERVAL_MS } from '../src/im/lark/dm-inbox-owner.js';
 import { clearVisibleThreadMessages, getVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
 import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
 import * as secretaryV2Command from '../src/secretary-v2/command.js';
@@ -3404,6 +3418,68 @@ describe('Lark event dispatcher — durable primary processor', () => {
       expect(mockListChatMessagesUntil).not.toHaveBeenCalled();
       runtime.close();
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /**
+   * 私信代答轮询的接线。群监听在 durable-primary 下由历史恢复接管（见上一条用例），
+   * 私信没有等价驱动源：同事发给本人的私信 bot 收不到任何 WS 事件，只有这条轮询会发现它。
+   * 所以两种模式都必须真拍到——非 primary 挂在 connect()，primary 挂在 leadership 信号上。
+   * 把 startDmInboxPoll 的调用点删掉，或放回 enqueuePrimary 早退之后，这里会红。
+   */
+  it('polls the dm inbox on the legacy connect path and stops it on close', async () => {
+    vi.useFakeTimers();
+    try {
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      // 夹具自带计数，不复位就会把上一条用例的拍读带进来。
+      dmAgentReplyReadMock.mockReset().mockReturnValue({ enabled: false, whitelist: [] });
+      const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', makeHandlers());
+      runtime.connect();
+      expect(dmAgentReplyReadMock).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(DM_INBOX_POLL_INTERVAL_MS);
+      // 一拍里两处会读配置：轮询本身，以及排在它前面的心跳提醒（两者各读一次）。
+      expect(dmAgentReplyReadMock).toHaveBeenCalledTimes(2);
+      runtime.close();
+      await vi.advanceTimersByTimeAsync(DM_INBOX_POLL_INTERVAL_MS * 2);
+      expect(dmAgentReplyReadMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('polls the dm inbox only while durable primary leadership is held', async () => {
+    vi.useFakeTimers();
+    const leadership = new AbortController();
+    try {
+      setupBotState({ allowedUsers: [USER_OPEN_ID] });
+      // 夹具自带计数，不复位就会把上一条用例的拍读带进来。
+      dmAgentReplyReadMock.mockReset().mockReturnValue({ enabled: false, whitelist: [] });
+      const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', makeHandlers(), 'feishu', undefined, {
+        enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' as const })),
+        primaryRecoverySettleMs: 0,
+      });
+      // 每个副本都开一条 socket，但只有拿到 leadership 的那个能代答：先建连不得起轮询。
+      runtime.connect();
+      await vi.advanceTimersByTimeAsync(DM_INBOX_POLL_INTERVAL_MS * 2);
+      expect(dmAgentReplyReadMock).not.toHaveBeenCalled();
+
+      const { ready } = runtime.connectPrimary({ signal: leadership.signal });
+      capturedWsClientOptions?.onReady?.();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await ready;
+      // 建连到就绪这段本身会拍几次，清掉计数只留「持主期间按节拍继续拍」这一段。
+      dmAgentReplyReadMock.mockClear();
+      await vi.advanceTimersByTimeAsync(DM_INBOX_POLL_INTERVAL_MS);
+      // 一拍两读：轮询 + 心跳提醒。
+      expect(dmAgentReplyReadMock).toHaveBeenCalledTimes(2);
+
+      leadership.abort();
+      await vi.advanceTimersByTimeAsync(DM_INBOX_POLL_INTERVAL_MS * 2);
+      expect(dmAgentReplyReadMock).toHaveBeenCalledTimes(2);
+      runtime.close();
+    } finally {
+      leadership.abort();
       vi.useRealTimers();
     }
   });

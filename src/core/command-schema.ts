@@ -212,6 +212,13 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: '/issue', sessionPolicy: 'sessionless', help: ['help.issue'],
   },
   {
+    // 私信代答：白名单/开关/代发都落 dm-agent-reply-store，轮询在 event-dispatcher。
+    // 多行是为了让 owner 直接把 AI 草拟的多段回复贴进 `/inbox send`。
+    name: '/inbox', sessionPolicy: 'sessionless', multiline: true, literalBody: true,
+    help: ['help.inbox'],
+    notes: '子命令在 handler 里解析；owner 闸在 command-handler 的 case 内（非 owner 直接拒）',
+  },
+  {
     name: '/cleanup-wt', sessionPolicy: 'sessionless', help: ['help.cleanup_wt'],
     notes: '恰好 1 个 token（清理任务 ID）；主干 #956 引入，rebase 时与 oracle 同步登记',
   },
