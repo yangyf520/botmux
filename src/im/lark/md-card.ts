@@ -120,7 +120,7 @@ function tagChartGroup(elements: any[], group: ChartGroup): any[] {
  *  drift between an explicit `botmux send` and an automatic fallback reply. */
 export const REPLY_CARD_CONFIG = {
   update_multi: true,
-  width_mode: 'fill',
+  width_mode: 'default',
 } as const;
 
 export interface ReplyCardV2 {

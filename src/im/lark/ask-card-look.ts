@@ -25,7 +25,7 @@ export const ASK_CARD_COLORS = {
 } as const;
 
 export function askCardConfig(): El {
-  return { width_mode: 'fill', update_multi: true, style: { color: ASK_CARD_COLORS } };
+  return { width_mode: 'default', update_multi: true, style: { color: ASK_CARD_COLORS } };
 }
 
 /** Elements counted the conservative way: every object carrying a `tag`, text objects included. */

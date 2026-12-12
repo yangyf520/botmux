@@ -1787,7 +1787,7 @@ describe('public process and fallback compatibility', () => {
         { id: 'other', name: 'custom_tool', subject: 'custom input' },
       ],
     }, presentation));
-    expect(card.config.width_mode).toBe('fill');
+    expect(card.config.width_mode).toBe('default');
     expect(card.body.elements[0].content).toBe('💭 **处理中**');
     const panel = card.body.elements.find((element: any) => element.tag === 'collapsible_panel');
     expect(panel).toMatchObject({ expanded: false, background_color: 'grey-50', border: { corner_radius: '8px' } });
