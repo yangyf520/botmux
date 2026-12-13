@@ -615,6 +615,20 @@ describe('私信代答命令', () => {
     expect(store.settings.allowUnsandboxed).toBe(false);
   });
 
+  it('status 在禁答词为空时明确告警：0 条等于什么都没拦', async () => {
+    store.settings = { enabled: true, whitelist: ['ou_alice'] };
+    const replies = await run('status');
+    expect(replies.join('\n')).toContain('未生效');
+    expect(replies.join('\n')).toContain('/inbox on');
+  });
+
+  it('status 在禁答词非空时只报数量', async () => {
+    store.settings = { enabled: true, whitelist: ['ou_alice'], denyTopics: ['转账'] };
+    const replies = await run('status');
+    expect(replies.join('\n')).toContain('禁答话题：1 条');
+    expect(replies.join('\n')).not.toContain('未生效');
+  });
+
   it('drop 丢掉草稿后列表里不再出现，编号回到 1 号', async () => {
     store.ledger = [drafted()];
     const replies = await run('drop 1');

@@ -468,7 +468,10 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
       `代答已开启：白名单 ${settings.whitelist.length} 人`,
       `回显会话：${settings.ownerDmChatId ?? '尚未建立（下一条草稿会自动建）'}`,
       `待发送草稿：${drafts.length} 条`,
-      `禁答话题：${settings.denyTopics?.length ?? 0} 条`,
+      // 0 条不是「没配」，而是「什么都不会拦」：老配置升级上来时不会自动补默认词。
+      (settings.denyTopics?.length ?? 0) === 0
+        ? '禁答话题：0 条（未生效——金额/承诺类不会被拦；发 `/inbox on` 补默认词）'
+        : `禁答话题：${settings.denyTopics?.length ?? 0} 条`,
       settings.quietStartMin !== undefined && settings.quietEndMin !== undefined
         && settings.quietStartMin !== settings.quietEndMin
         ? `静默时段：${formatMinuteOfDay(settings.quietStartMin)}–${formatMinuteOfDay(settings.quietEndMin)}`
