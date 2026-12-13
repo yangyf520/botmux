@@ -54,6 +54,12 @@ export interface InboxCommandInput {
   reply: (text: string) => Promise<void>;
   /** 会话类型。取不到时按群处理——`list` / `status` 回显的是同事私信原文与 `ou_`。 */
   chatType?: string;
+  /**
+   * 当前会话最近一轮代答回复（正文）。由调用方从会话的 `currentTurnId` 取，
+   * 只在 `/inbox send` 省略正文时用：省掉「复制回复 → 粘贴回来」这一步。
+   * 取不到（会话已回收、那轮还没答完）就返回 undefined，命令退回升级提示。
+   */
+  agentDraft?: () => string | undefined;
 }
 
 /**
@@ -578,9 +584,18 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
       return;
     }
     const target = drafts[index - 1];
-    const text = toPlainDmText(raw.replace(/^\s*send\s+\d+\s*/i, '').trim() || (tokens.slice(2).join(' ').trim()));
+    const typed = toPlainDmText(raw.replace(/^\s*send\s+\d+\s*/i, '').trim() || (tokens.slice(2).join(' ').trim()));
+    // 只留一条在途草稿时，正文直接取代答会话里的最新一轮回复。多条在途时
+    // 「这一句对应哪一轮」没有可靠依据（同一会话里的回复按顺序生成，但那属于
+    // 另一个模块的内部时序），宁可要求本人带上正文，也不猜错人发出去。
+    const fromSession = !typed && drafts.length === 1
+      ? toPlainDmText(input.agentDraft?.() ?? '')
+      : '';
+    const text = typed || fromSession;
     if (!target.dmChatId || !text) {
-      await reply('用法：`/inbox send <编号> <正文>` —— 正文就是要替本人发出去的内容。');
+      await reply(drafts.length > 1
+        ? '在途草稿不止一条，判断不出这一句属于哪一轮回复，请带上正文：`/inbox send <编号> <正文>`。'
+        : '用法：`/inbox send <编号> <正文>` —— 只留一条草稿时可以省略正文，直接发代答会话里的最新回复。');
       return;
     }
     // 出站体检先做：凭证、本机路径、内部 id 一旦替本人发出去就撤不回。
@@ -645,7 +660,8 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
       ...(target.messageId ? { sourceMessageId: target.messageId } : {}),
     });
     await reply(`已以你本人身份发出：${oneLine(text)}`
-      + (recorded ? '' : '\n（台账没写进去：这条不会出现在 `/inbox recall` 里，请查 daemon 日志。）'));
+      + (fromSession ? '（正文取自代答会话的最新回复）' : '')
+      + (recorded ? '' : '\n（台账没写进去：这条不会出现在 `/inbox recall` 里， 请查 daemon 日志。）'));
     return;
   }
 

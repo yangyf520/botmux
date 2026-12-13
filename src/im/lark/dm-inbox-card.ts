@@ -69,7 +69,7 @@ export function buildDmDraftCard(input: DmDraftCardInput): string {
     quoted,
   ].join('\n\n');
   const note = state === 'pending'
-    ? '回复内容在代答会话里改好，用 `/inbox send <编号> <正文>` 以本人身份发出；这张卡只管处理或静音。'
+    ? '回复在下面这条会话里；只留一条草稿时 `/inbox send <编号>` 直接发它，想改就带上自己的正文。这张卡只管处理或静音。'
     : STATE_LINE[state];
   const buttons = state === 'pending'
     ? [

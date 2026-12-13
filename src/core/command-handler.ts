@@ -15,6 +15,7 @@ import { showDefaultModelPicker, showSessionModelPicker, authorizeSessionPinMode
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { inspectAntigravityAccounts } from '../services/antigravity-accounts.js';
 import { cancelAntigravityRotationReplay, formatAntigravityStatusLine } from './antigravity-rotation.js';
+import { turnFinalText } from './turn-outcome.js';
 import { resetSessionCodexModelSelection, dshRuntimeForSession } from './worker-pool.js';
 import { formatSlashGroupName, parseGroupCreationArgs, resolveGroupCreationAgents, resolveGroupDecorations, knownGroupBotMentions, knownGroupBotNames, shouldOpenGroupCreateCard, type GroupCreationArgs } from '../services/group-creation-options.js';
 import { recordCreatedGroup } from '../services/created-groups-store.js';
@@ -5899,6 +5900,12 @@ export async function handleCommand(
           ownerOpenId,
           // 命令面回显同事私信原文，只许在 owner↔bot 的单聊里用（命令模块内按 p2p 判定）。
           chatType: ds?.chatType ?? message.chatType,
+          // 会话里刚答完的那一轮就是这份草稿。只读内存里的最终文本，不落新状态；
+          // `/inbox` 是 sessionless 命令，不会自己产生新轮，所以这里取的仍是代答的那轮。
+          agentDraft: () => {
+            const turnId = ds?.currentTurnId;
+            return ds && turnId ? turnFinalText(ds, turnId, config.session.dataDir) : undefined;
+          },
           reply: async text => { await sessionReply(rootId, text); },
         });
         logger.info(`[${logTag}] Inbox command handled`);

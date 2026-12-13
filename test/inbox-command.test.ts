@@ -194,13 +194,14 @@ vi.mock('../src/im/lark/client.js', () => ({
 
 import { dmInboxCommandAllowed, handleInboxCommand } from '../src/im/lark/inbox-command.js';
 
-async function run(raw: string, chatType = 'p2p'): Promise<string[]> {
+async function run(raw: string, chatType = 'p2p', agentDraft?: () => string | undefined): Promise<string[]> {
   const replies: string[] = [];
   await handleInboxCommand({
     raw,
     larkAppId: 'app-x',
     ownerOpenId: 'ou_owner',
     chatType,
+    ...(agentDraft ? { agentDraft } : {}),
     reply: async text => { replies.push(text); },
   });
   return replies;
@@ -384,6 +385,43 @@ describe('私信代答命令', () => {
     });
     expect(store.ledger[0]).toMatchObject({ result: 'sent', confirmed: true, outbound: '下午三点前给你' });
     expect(replies.join('\n')).toContain('已以你本人身份发出');
+  });
+
+  it('send 省略正文时直接发代答会话里的最新回复，回执标明正文来源', async () => {
+    store.settings = { enabled: true, whitelist: ['ou_alice'] };
+    store.ledger = [drafted()];
+    const replies = await run('send 1', 'p2p', () => '下午三点前给你');
+    expect(owner.sends).toHaveLength(1);
+    expect(owner.sends[0]).toMatchObject({ text: '下午三点前给你', chatId: 'oc_dm_friend' });
+    expect(store.ledger[0]).toMatchObject({ result: 'sent', outbound: '下午三点前给你' });
+    expect(replies.join('\n')).toContain('取自代答会话');
+  });
+
+  it('send 省略正文但正文里含凭证时仍被出站体检拦下', async () => {
+    store.settings = { enabled: true, whitelist: ['ou_alice'] };
+    store.ledger = [drafted()];
+    const replies = await run('send 1', 'p2p', () => 'token 是 sk-abcdefghijklmnopqrst');
+    expect(owner.sends).toHaveLength(0);
+    expect(replies.join('\n')).toContain('已拦下');
+  });
+
+  it('send 省略正文但在途草稿不止一条时拒绝，要求本人带上正文', async () => {
+    store.settings = { enabled: true, whitelist: ['ou_alice'] };
+    store.ledger = [
+      drafted(),
+      drafted({ ts: Date.now() + 1000, messageId: 'om_inbound_2', inbound: '明天能发版吗' }),
+    ];
+    const replies = await run('send 1', 'p2p', () => '下午三点前给你');
+    expect(owner.sends).toHaveLength(0);
+    expect(replies.join('\n')).toContain('不止一条');
+  });
+
+  it('send 省略正文但取不到会话回复时退回带正文的用法', async () => {
+    store.settings = { enabled: true, whitelist: ['ou_alice'] };
+    store.ledger = [drafted()];
+    const replies = await run('send 1');
+    expect(owner.sends).toHaveLength(0);
+    expect(replies.join('\n')).toContain('可以省略正文');
   });
 
   it('send 改了正文再发一次，幂等键跟着变——否则新正文会被飞书按重复请求吞掉', async () => {
