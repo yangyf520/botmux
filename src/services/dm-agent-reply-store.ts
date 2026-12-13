@@ -57,6 +57,11 @@ export interface DmAgentReplySettings {
    */
   allowUnsandboxed?: boolean;
   /**
+   * 上面那条放行的到期时刻（epoch 秒）。缺省 = 无期限（旧配置升级上来不能因此停轮询）。
+   * 到期后自动回到 fail closed：忘了关的窗口有界。
+   */
+  unsafeAllowUntilSec?: number;
+  /**
    * 心跳提醒：草稿放了这么多分钟还没处理，就在 owner 私聊再提醒一次（每份草稿最多一次）。
    * 未设置 = 不提醒。上限 1440 分钟（一天），免得写进一个永远不触发的值。
    */
@@ -132,6 +137,10 @@ export function normalizeDmAgentReplySettings(raw: unknown): DmAgentReplySetting
     : undefined;
   const pausedPeers = trimmedList(entry.pausedPeers).filter(id => /^ou_[A-Za-z0-9_-]{6,}$/.test(id));
   const allowUnsandboxed = entry.allowUnsandboxed === true;
+  const unsafeAllowUntilSec = typeof entry.unsafeAllowUntilSec === 'number'
+    && Number.isFinite(entry.unsafeAllowUntilSec) && entry.unsafeAllowUntilSec > 0
+    ? Math.floor(entry.unsafeAllowUntilSec)
+    : undefined;
   const remindAfterMin = typeof entry.remindAfterMin === 'number' && Number.isFinite(entry.remindAfterMin)
     && entry.remindAfterMin >= 1 && entry.remindAfterMin <= 1440
     ? Math.floor(entry.remindAfterMin)
@@ -156,6 +165,7 @@ export function normalizeDmAgentReplySettings(raw: unknown): DmAgentReplySetting
     ...(expiresAtSec !== undefined ? { expiresAtSec } : {}),
     ...(pausedPeers.length > 0 ? { pausedPeers } : {}),
     ...(allowUnsandboxed ? { allowUnsandboxed } : {}),
+    ...(unsafeAllowUntilSec !== undefined ? { unsafeAllowUntilSec } : {}),
     ...(remindAfterMin !== undefined ? { remindAfterMin } : {}),
   };
 }
@@ -199,6 +209,7 @@ export function updateDmAgentReplySettings(
         ...(patch.expiresAtSec !== undefined ? { expiresAtSec: patch.expiresAtSec } : {}),
         ...(patch.pausedPeers !== undefined ? { pausedPeers: patch.pausedPeers } : {}),
         ...(patch.allowUnsandboxed !== undefined ? { allowUnsandboxed: patch.allowUnsandboxed } : {}),
+        ...(patch.unsafeAllowUntilSec !== undefined ? { unsafeAllowUntilSec: patch.unsafeAllowUntilSec } : {}),
         ...(patch.remindAfterMin !== undefined ? { remindAfterMin: patch.remindAfterMin } : {}),
       });
       atomicWriteFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });

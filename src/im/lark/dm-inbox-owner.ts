@@ -503,16 +503,53 @@ export function formatDmInboxContext(lines: readonly DmContextLine[]): string {
  *
  * 失败不拦代答：拿不到上下文只是退回「只看这一条」，不该让整条消息漏掉。
  */
+/** 一次会话读取的两个产出：能给模型的上下文，与「本人是不是已经亲自回过」。 */
+export interface DmChatContext {
+  lines: DmContextLine[];
+  /** owner 在这条私信之后已经在该单聊里说过话（bot 的回显不算）。 */
+  ownerRepliedAfter: boolean;
+}
+
+const NO_DM_CONTEXT: DmChatContext = { lines: [], ownerRepliedAfter: false };
+
+/**
+ * 本人是否在目标消息之后亲自发过言。
+ *
+ * 用途是「真人上线即停止代答」：本人已经在场回话，再替他出一份草稿就是抢话。
+ * 只认本人 id 的用户消息；bot 自己的回发 id 以 `cli_` 开头，天然不匹配。
+ */
+export function pickDmOwnerRepliedAfter(
+  items: readonly any[],
+  ownerOpenId: string,
+  afterSec: number | undefined,
+): boolean {
+  if (afterSec === undefined) return false;
+  for (const item of items) {
+    if (!item || item.deleted === true) continue;
+    if (item?.sender?.id !== ownerOpenId) continue;
+    const createTime = Number(item?.create_time);
+    if (!Number.isFinite(createTime)) continue;
+    if (Math.floor(createTime / 1000) > afterSec) return true;
+  }
+  return false;
+}
+
+/**
+ * 取这条私信所在单聊的最近几条消息，给草稿补上下文。
+ *
+ * 失败不拦代答：拿不到上下文只是退回「只看这一条」，不该让整条消息漏掉——
+ * 同理拿不到历史时 `ownerRepliedAfter` 一律为假（宁可多出一条草稿，也不静默漏答）。
+ */
 export async function fetchDmChatContext(input: {
   larkAppId: string;
   ownerOpenId: string;
   chatId: string;
   beforeSec?: number;
   limit?: number;
-}, deps: DmIoDeps = {}): Promise<DmContextLine[]> {
-  if (!/^oc_[A-Za-z0-9_-]{6,}$/.test(input.chatId)) return [];
+}, deps: DmIoDeps = {}): Promise<DmChatContext> {
+  if (!/^oc_[A-Za-z0-9_-]{6,}$/.test(input.chatId)) return NO_DM_CONTEXT;
   const accessToken = deps.accessToken ?? await ownerAccessToken(input.larkAppId, input.ownerOpenId);
-  if (!accessToken) return [];
+  if (!accessToken) return NO_DM_CONTEXT;
   const client = deps.client ?? (getBotClient(input.larkAppId) as unknown as DmSdkClient);
   const limit = Math.max(1, input.limit ?? DM_INBOX_CONTEXT_LIMIT);
   try {
@@ -525,12 +562,15 @@ export async function fetchDmChatContext(input: {
         page_size: Math.min(50, limit + 2),
       },
     }, withUserAccessToken(accessToken));
-    if (res?.code !== 0) return [];
+    if (res?.code !== 0) return NO_DM_CONTEXT;
     const items = Array.isArray(res?.data?.items) ? res.data.items : [];
-    return pickDmContextLines(items, input.ownerOpenId, input.beforeSec, limit);
+    return {
+      lines: pickDmContextLines(items, input.ownerOpenId, input.beforeSec, limit),
+      ownerRepliedAfter: pickDmOwnerRepliedAfter(items, input.ownerOpenId, input.beforeSec),
+    };
   } catch (err) {
     logger.debug(`[dm-context] 取上下文失败: ${err instanceof Error ? err.message : String(err)}`);
-    return [];
+    return NO_DM_CONTEXT;
   }
 }
 
@@ -713,10 +753,16 @@ export function dmManualDropStreak(
 export function dmSandboxVerdict(
   botSandbox: boolean | 'oncall' | 'scratch' | 'off' | undefined,
   allowUnsandboxed: boolean | undefined,
+  /** 放行到期时刻（epoch 秒）。缺省表示无期限——旧配置没有这个字段，不能因为升级就停轮询。 */
+  allowUntilSec?: number,
+  nowSec: number = Math.floor(Date.now() / 1000),
 ): 'restricted' | 'explicitly-allowed' | 'refused' {
   const engaged = botSandbox === true || botSandbox === 'oncall' || botSandbox === 'scratch';
   if (engaged) return 'restricted';
-  return allowUnsandboxed === true ? 'explicitly-allowed' : 'refused';
+  if (allowUnsandboxed !== true) return 'refused';
+  // 限时放行到期后自动回到「拒绝」：忘了关的窗口有界。
+  if (allowUntilSec !== undefined && allowUntilSec <= nowSec) return 'refused';
+  return 'explicitly-allowed';
 }
 
 /**
@@ -844,6 +890,16 @@ export function scanDmOutboundRisk(text: string): DmOutboundScan {
   }
   return {};
 }
+
+/** 默认禁答词：金额、凭证、承诺类话题一律转人工。
+ *
+ * 新启用代答时（`/inbox on`）若还没有自定义词表就写入这批——发布给他人使用时，
+ * 大多数人不配词表，而这几类话题替本人开口的代价最高。写入即数据，`/inbox deny rm`
+ * 可以删，不做「默认项不可删」的隐式并集。
+ */
+export const DM_DEFAULT_DENY_TOPICS: readonly string[] = [
+  '转账', '汇款', '借钱', '付款', '密码', '验证码', '身份证', '银行卡', '工资', '合同', '签字', '报销',
+];
 
 /**
  * 禁答清单命中判定：返回命中的那个词，未命中返回 undefined。

@@ -28,6 +28,7 @@
 import { appendDmAgentReplyLedger, clearDmAgentReplyLedger, readDmAgentReplyLedger, readDmAgentReplySettings, updateDmAgentReplySettings } from '../../services/dm-agent-reply-store.js';
 import {
   checkDmDraftStillValid,
+  DM_DEFAULT_DENY_TOPICS,
   DM_DRAFT_TTL_MS,
   dmDraftExpired,
   dmReplyIdempotencyKey,
@@ -137,6 +138,12 @@ async function resolveWhitelistIds(larkAppId: string, asked: string[]): Promise<
   };
 }
 
+/** 启用代答时补默认禁答词：只在还没配过词表时生效，已有配置一个字都不动。 */
+function seedDefaultDenyTopics(configured: readonly string[] | undefined): string[] | undefined {
+  if (configured && configured.length > 0) return undefined;
+  return [...DM_DEFAULT_DENY_TOPICS];
+}
+
 export async function handleInboxCommand(input: InboxCommandInput): Promise<void> {
   const { raw, larkAppId, ownerOpenId, reply, chatType } = input;
   if (!dmInboxCommandAllowed(chatType)) {
@@ -157,8 +164,15 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
       // 不带参数只是把开关推上，不动已有名单；但过期了的定时自关闭要一起清掉，
       // 否则刚推上就会被下一拍按「已到期」关回去。
       const stale = settings.expiresAtSec && settings.expiresAtSec * 1000 <= Date.now();
-      updateDmAgentReplySettings({ enabled: true, ...(stale ? { expiresAtSec: 0 } : {}) });
-      await reply(`已开启私信代答（沿用现有名单 ${settings.whitelist.length} 人）。`);
+      const seededDeny = seedDefaultDenyTopics(settings.denyTopics);
+      updateDmAgentReplySettings({
+        enabled: true,
+        ...(stale ? { expiresAtSec: 0 } : {}),
+        ...(seededDeny ? { denyTopics: seededDeny } : {}),
+      });
+      await reply(`已开启私信代答（沿用现有名单 ${settings.whitelist.length} 人）。`
+        + (seededDeny ? `\n已写入 ${seededDeny.length} 个默认禁答词（金额/凭证/承诺类），命中就转人工；`
+          + '要改用 `/inbox deny add <词>` / `/inbox deny rm <词>`。' : ''));
       return;
     }
     const { ids, missed, errored, labels } = await resolveWhitelistIds(larkAppId, asked);
@@ -175,15 +189,18 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
     const peerLabels = { ...(settings.peerLabels ?? {}), ...labels };
     // 上次设置的定时自关闭若已过期，开新一局时顺手清掉；否则刚开就会被下一拍关掉。
     const staleExpiry = settings.expiresAtSec && settings.expiresAtSec * 1000 <= Date.now() ? 0 : undefined;
+    const seededDeny = seedDefaultDenyTopics(settings.denyTopics);
     updateDmAgentReplySettings({
       enabled: true,
       whitelist,
       peerLabels,
       ...(staleExpiry === 0 ? { expiresAtSec: 0 } : {}),
+      ...(seededDeny ? { denyTopics: seededDeny } : {}),
     });
     await reply(
       `已开启私信代答（白名单 ${whitelist.length} 人）。新私信的草拟回复会发到本会话，`
       + '确认后回 `/inbox send <编号> <正文>` 以你本人身份发出，移除某人用 `/inbox rm <同一个标识>`。\n'
+      + (seededDeny ? `已写入 ${seededDeny.length} 个默认禁答词（金额/凭证/承诺类），改词表用 \`/inbox deny\`。\n` : '')
       + (missed.length ? `没认出来：${missed.join(' ')}\n` : '')
       + `若还没授权，先发：${dmSearchRemediation()}`,
     );
@@ -381,24 +398,41 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
 
   if (sub === 'unsafe') {
     const action = (tokens[1] ?? '').toLowerCase();
-    const verdict = dmSandboxVerdict(botSandboxOf(larkAppId), settings.allowUnsandboxed);
+    const verdict = dmSandboxVerdict(
+      botSandboxOf(larkAppId), settings.allowUnsandboxed, settings.unsafeAllowUntilSec,
+    );
     if (action !== 'allow' && action !== 'deny') {
       await reply(verdict === 'restricted'
         ? '会话沙盒：受限（carrier bot 开了沙盒），代答正常轮询。'
         : verdict === 'explicitly-allowed'
-          ? '会话沙盒：**未开**，但已显式放行。同事私信里的指令仍可能被这个会话执行，'
+          ? '会话沙盒：**未开**，但已显式放行'
+            + (settings.unsafeAllowUntilSec !== undefined
+              ? `（至 ${formatWallClock(settings.unsafeAllowUntilSec * 1000)} 自动到期）`
+              : '（无期限）')
+            + '。同事私信里的指令仍可能被这个会话执行，'
             + '建议尽快换成开了沙盒的 carrier bot 后再 `/inbox unsafe deny`。'
           : '会话沙盒：**未开**，代答已停轮询。给代答单独配一个开了沙盒的 bot（carrierBot），'
-            + '或发 `/inbox unsafe allow` 临时放行。');
+            + '或发 `/inbox unsafe allow` 限时放行。');
       return;
     }
     if (action === 'allow') {
-      updateDmAgentReplySettings({ allowUnsandboxed: true });
-      await reply('已显式放行：carrier bot 没开沙盒时也继续轮询。'
-        + '风险照旧——草稿会话拿着 bot 的工具与本机文件权限。');
+      // 默认 24 小时：放行是为了「临时救急」，忘了关的窗口必须有界。
+      // `/inbox unsafe allow forever` 只用于本人长期自用，发布给他人时不要用。
+      const arg = (tokens[2] ?? '').toLowerCase();
+      const forever = arg === 'forever';
+      const untilSec = forever ? undefined : Math.floor(Date.now() / 1000) + 24 * 3600;
+      updateDmAgentReplySettings({
+        allowUnsandboxed: true,
+        ...(untilSec !== undefined ? { unsafeAllowUntilSec: untilSec } : { unsafeAllowUntilSec: 0 }),
+      });
+      await reply(forever
+        ? '已显式放行（无期限）：carrier bot 没开沙盒时也继续轮询。风险照旧——草稿会话拿着 bot 的工具与本机文件权限。'
+        : `已显式放行 24 小时（到 ${formatWallClock((untilSec as number) * 1000)} 自动回到拒绝）：`
+          + 'carrier bot 没开沙盒时也继续轮询。'
+          + '要长期自用可发 `/inbox unsafe allow forever`，要撤销发 `/inbox unsafe deny`。');
       return;
     }
-    updateDmAgentReplySettings({ allowUnsandboxed: false });
+    updateDmAgentReplySettings({ allowUnsandboxed: false, unsafeAllowUntilSec: 0 });
     await reply('已撤销放行：carrier bot 没开沙盒时代答不再轮询。');
     return;
   }
@@ -447,10 +481,17 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
         ? `心跳提醒：${settings.remindAfterMin} 分钟后`
         : '心跳提醒：未开启',
       (() => {
-        const verdict = dmSandboxVerdict(botSandboxOf(larkAppId), settings.allowUnsandboxed);
+        const verdict = dmSandboxVerdict(
+          botSandboxOf(larkAppId), settings.allowUnsandboxed, settings.unsafeAllowUntilSec,
+        );
         return verdict === 'restricted' ? '会话沙盒：受限'
-          : verdict === 'explicitly-allowed' ? '会话沙盒：未开（已放行）'
-            : '会话沙盒：未开（代答已停）';
+          : verdict === 'explicitly-allowed'
+            ? (settings.unsafeAllowUntilSec !== undefined
+              ? `会话沙盒：未开（限时放行至 ${formatWallClock(settings.unsafeAllowUntilSec * 1000)}）`
+              : '会话沙盒：未开（已放行，无期限）')
+            : settings.allowUnsandboxed === true
+              ? '会话沙盒：未开（放行已到期，代答已停）'
+              : '会话沙盒：未开（代答已停）';
       })(),
     ];
     await reply(lines.join('\n'));

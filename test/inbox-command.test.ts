@@ -12,6 +12,7 @@ const store = vi.hoisted(() => {
     enabled: boolean; whitelist: string[]; denyTopics?: string[];
     quietStartMin?: number; quietEndMin?: number; peerLabels?: Record<string, string>;
     expiresAtSec?: number; pausedPeers?: string[]; allowUnsandboxed?: boolean;
+    unsafeAllowUntilSec?: number;
     remindAfterMin?: number;
   } = { enabled: false, whitelist: [] };
   return {
@@ -114,10 +115,17 @@ vi.mock('../src/im/lark/dm-inbox-owner.js', () => ({
   dmManualDropStreak: dmPure.dropStreak,
   dmReplyIdempotencyKey: dmPure.replyKey,
   openDmDrafts: dmPure.openDrafts,
-  dmSandboxVerdict: (sandbox: unknown, allow: boolean | undefined) => {
+  dmSandboxVerdict: (sandbox: unknown, allow: boolean | undefined, untilSec?: number, nowSec?: number) => {
     const engaged = sandbox === true || sandbox === 'oncall' || sandbox === 'scratch';
-    return engaged ? 'restricted' : allow === true ? 'explicitly-allowed' : 'refused';
+    if (engaged) return 'restricted';
+    if (allow !== true) return 'refused';
+    const now = nowSec ?? Math.floor(Date.now() / 1000);
+    if (untilSec !== undefined && untilSec <= now) return 'refused';
+    return 'explicitly-allowed';
   },
+  DM_DEFAULT_DENY_TOPICS: [
+    '转账', '汇款', '借钱', '付款', '密码', '验证码', '身份证', '银行卡', '工资', '合同', '签字', '报销',
+  ],
   dmSearchRemediation: () => '/login --scope search:message im:message',
 }));
 
@@ -245,10 +253,20 @@ describe('私信代答命令', () => {
     expect(dmInboxCommandAllowed('p2p')).toBe(true);
   });
 
-  it('on 带名单时同时写启用与名单', async () => {
+  it('on 带名单时同时写启用与名单，并补上默认禁答词', async () => {
     const replies = await run('on ou_alice ou_bobby');
     expect(store.settings).toMatchObject({ enabled: true, whitelist: ['ou_alice', 'ou_bobby'] });
+    expect(store.settings.denyTopics).toContain('转账');
+    expect(store.settings.denyTopics).toContain('验证码');
     expect(replies.join('\n')).toContain('白名单 2 人');
+    expect(replies.join('\n')).toContain('默认禁答词');
+  });
+
+  it('已有自定义词表时 on 不碰它', async () => {
+    store.settings = { enabled: false, whitelist: [], denyTopics: ['调薪'] };
+    const replies = await run('on ou_alice');
+    expect(store.settings.denyTopics).toEqual(['调薪']);
+    expect(replies.join('\n')).not.toContain('默认禁答词');
   });
 
   it('on 追加而非覆盖：已在名单里的人不会被一句新命令抹掉', async () => {
@@ -575,17 +593,24 @@ describe('私信代答命令', () => {
     expect(store.settings.expiresAtSec).toBe(0);
   });
 
-  it('unsafe 默认拒绝，allow 显式放行、deny 撤销，状态行同步变化', async () => {
+  it('unsafe 默认拒绝，allow 默认 24 小时、forever 才无期限，deny 撤销', async () => {
     const before = await run('unsafe');
     expect(before.join('\n')).toContain('代答已停轮询');
     await run('unsafe allow');
     expect(store.settings.allowUnsandboxed).toBe(true);
+    const until = store.settings.unsafeAllowUntilSec;
+    expect(typeof until).toBe('number');
+    // 24 小时 ± 1 分钟：到期后自动回拒绝，忘了关的窗口有界。
+    expect(Math.abs((until as number) - Date.now() / 1000 - 24 * 3600)).toBeLessThan(60);
     const allowed = await run('unsafe');
     expect(allowed.join('\n')).toContain('已显式放行');
     store.settings.enabled = true;
     store.settings.whitelist = ['ou_alice'];
     const status = await run('status');
     expect(status.join('\n')).toContain('会话沙盒');
+    expect(status.join('\n')).toContain('限时放行至');
+    await run('unsafe allow forever');
+    expect(store.settings.unsafeAllowUntilSec).toBe(0);
     await run('unsafe deny');
     expect(store.settings.allowUnsandboxed).toBe(false);
   });

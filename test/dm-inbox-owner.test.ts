@@ -27,6 +27,7 @@ import {
   nextDmSearchFailure,
   matchDmDenyTopic,
   pickDmContextLines,
+  pickDmOwnerRepliedAfter,
   planDmDraftBatches,
   planDmInboxDispatch,
   resolveDmInboxWindow,
@@ -632,14 +633,14 @@ describe('草稿上下文', () => {
     expect(observed.indexOf('来年需要买多少资产吗')).toBeLessThan(observed.indexOf('预算'));
   });
 
-  it('取上下文失败只退回「只看这一条」，不让整条私信漏掉', async () => {
+  it('取上下文失败只退回「只看这一条」，不让整条私信漏掉，也不谎称本人已回', async () => {
     const boom = {
       im: { v1: { message: { list: async () => { throw new Error('network'); } } } },
     };
     await expect(fetchDmChatContext(
       { larkAppId: 'cli_a1b2', ownerOpenId: OWNER, chatId: 'oc_123456', beforeSec: 2 },
       { client: boom, accessToken: 't' },
-    )).resolves.toEqual([]);
+    )).resolves.toEqual({ lines: [], ownerRepliedAfter: false });
   });
 
   it('会话号不像 oc_ 时不去打接口', async () => {
@@ -1014,6 +1015,45 @@ describe('草稿会话安全边界', () => {
     expect(dmSandboxVerdict(false, false)).toBe('refused');
     expect(dmSandboxVerdict(undefined, true)).toBe('explicitly-allowed');
     expect(dmSandboxVerdict('off', true)).toBe('explicitly-allowed');
+  });
+
+  it('限时放行到期自动回到拒绝，未设期限视为无期限', () => {
+    const now = 1797000000;
+    expect(dmSandboxVerdict('off', true, now + 60, now)).toBe('explicitly-allowed');
+    expect(dmSandboxVerdict('off', true, now, now)).toBe('refused');
+    expect(dmSandboxVerdict('off', true, now - 1, now)).toBe('refused');
+    // 旧配置没有这个字段，升级后不能因此停轮询。
+    expect(dmSandboxVerdict('off', true, undefined, now)).toBe('explicitly-allowed');
+    // 开了沙盒时永远优先判受限，与放行是否到期无关。
+    expect(dmSandboxVerdict(true, true, now - 1, now)).toBe('restricted');
+  });
+});
+
+describe('真人上线即停手', () => {
+  const owner = 'ou_owner';
+  const peer = 'ou_peer';
+  function userMsg(sec: number, id: string) {
+    return {
+      message_id: `om_${id}_${sec}`,
+      create_time: String(sec * 1000),
+      sender: { id, sender_type: id.startsWith('cli_') ? 'app' : 'user' },
+    };
+  }
+
+  it('本人在目标之后说过话就跳过代答', () => {
+    expect(pickDmOwnerRepliedAfter([userMsg(1000, owner), userMsg(1100, owner)], owner, 1050)).toBe(true);
+  });
+
+  it('只在目标之前说过话不算，等于后面没有本人发言', () => {
+    expect(pickDmOwnerRepliedAfter([userMsg(900, owner), userMsg(1000, owner)], owner, 1050)).toBe(false);
+  });
+
+  it('别人（含 bot）发的消息不算本人回过', () => {
+    expect(pickDmOwnerRepliedAfter([userMsg(1100, 'cli_bot'), userMsg(1100, peer)], owner, 1050)).toBe(false);
+  });
+
+  it('目标时间未知时宁可放行，不静默漏答', () => {
+    expect(pickDmOwnerRepliedAfter([userMsg(9999, owner)], owner, undefined)).toBe(false);
   });
 });
 

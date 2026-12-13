@@ -5051,13 +5051,23 @@ async function pollDmInboxOnce(larkAppId: string, handlers: EventHandlers): Prom
   if (settings.carrierBot && settings.carrierBot !== larkAppId) return;
   // 草稿会话的安全边界：bot 没开沙盒时，同事私信（不可信输入）驱动的回复会跑在一个
   // 拿着本机文件权限的会话里。默认 fail closed，显式放行才继续。
-  const sandboxVerdict = dmSandboxVerdict(bot.config.sandbox, settings.allowUnsandboxed);
+  const sandboxVerdict = dmSandboxVerdict(
+    bot.config.sandbox,
+    settings.allowUnsandboxed,
+    settings.unsafeAllowUntilSec,
+  );
   if (sandboxVerdict === 'refused') {
+    // 限时放行到期是「自己关掉的」，与从来没开过区别开报，否则用户会以为配置丢了。
+    const allowExpired = settings.allowUnsandboxed === true
+      && settings.unsafeAllowUntilSec !== undefined
+      && settings.unsafeAllowUntilSec * 1000 <= Date.now();
     noticeDmInboxOnce(
       larkAppId,
-      'sandbox-off',
-      `[dm-inbox:${larkAppId}] 代答已暂停：承载会话的 bot 没开沙盒（同事私信是不可信输入）。`
-      + '给代答单独配一个开了沙盒的 bot（carrierBot），或临时发 /inbox unsafe allow 显式放行',
+      allowExpired ? `sandbox-allow-expired-${settings.unsafeAllowUntilSec}` : 'sandbox-off',
+      allowExpired
+        ? `[dm-inbox:${larkAppId}] 代答已暂停：无沙盒放行已到期。发起 /inbox unsafe allow 可续期，或改用开了沙盒的 carrier bot`
+        : `[dm-inbox:${larkAppId}] 代答已暂停：承载会话的 bot 没开沙盒（同事私信是不可信输入）。`
+          + '给代答单独配一个开了沙盒的 bot（carrierBot），或临时发 /inbox unsafe allow 显式放行',
     );
     return;
   }
@@ -5315,12 +5325,29 @@ async function pollDmInboxOnce(larkAppId: string, handlers: EventHandlers): Prom
       .join('\n\n');
     // 只有孤立的一句时，`嗯呢`、`预算` 这类短句只能靠猜：实测草稿会空到只剩一个 `👌`，
     // 或者一律退回「这条我需要自己回」。补上同会话里这条之前的几句；取不到就退回只看这一条。
-    const context = formatDmInboxContext(await fetchDmChatContext({
+    const chatContext = await fetchDmChatContext({
       larkAppId,
       ownerOpenId,
       chatId: claimed[0].chatId ?? '',
       beforeSec: claimed[0].createTimeSec,
-    }, { accessToken }));
+    }, { accessToken });
+    // 真人上线即停手：本人已经在这条之后亲自回过话，再代答就是抢话。
+    // 判断复用上面这次会话读取，不额外发请求。
+    if (chatContext.ownerRepliedAfter) {
+      appendDmAgentReplyLedger({
+        ts: Date.now(),
+        sender: claimed[0].senderId ?? '',
+        inbound: mergedText,
+        confirmed: false,
+        result: 'skipped',
+        messageId: anchor.messageId,
+        ...(claimed[0].chatId ? { dmChatId: claimed[0].chatId } : {}),
+        error: 'owner_replied',
+      });
+      logger.info(`[dm-inbox:${larkAppId}] 本人已亲自回过，跳过代答 ${anchor.messageId}`);
+      continue;
+    }
+    const context = formatDmInboxContext(chatContext.lines);
     const senderId = claimed[0].senderId ?? anchor.messageId;
     // 附件得带飞书给的真实消息体，下游才会把文件下下来；listener 在那之后才覆盖
     // `parsed.content`，所以指令位仍然只来自 match.prompt。形状选择见 {@link dmInboxEventShape}。
