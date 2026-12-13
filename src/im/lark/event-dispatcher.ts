@@ -5051,23 +5051,13 @@ async function pollDmInboxOnce(larkAppId: string, handlers: EventHandlers): Prom
   if (settings.carrierBot && settings.carrierBot !== larkAppId) return;
   // 草稿会话的安全边界：bot 没开沙盒时，同事私信（不可信输入）驱动的回复会跑在一个
   // 拿着本机文件权限的会话里。默认 fail closed，显式放行才继续。
-  const sandboxVerdict = dmSandboxVerdict(
-    bot.config.sandbox,
-    settings.allowUnsandboxed,
-    settings.unsafeAllowUntilSec,
-  );
+  const sandboxVerdict = dmSandboxVerdict(bot.config.sandbox, settings.allowUnsandboxed);
   if (sandboxVerdict === 'refused') {
-    // 限时放行到期是「自己关掉的」，与从来没开过区别开报，否则用户会以为配置丢了。
-    const allowExpired = settings.allowUnsandboxed === true
-      && settings.unsafeAllowUntilSec !== undefined
-      && settings.unsafeAllowUntilSec * 1000 <= Date.now();
     noticeDmInboxOnce(
       larkAppId,
-      allowExpired ? `sandbox-allow-expired-${settings.unsafeAllowUntilSec}` : 'sandbox-off',
-      allowExpired
-        ? `[dm-inbox:${larkAppId}] 代答已暂停：无沙盒放行已到期。发起 /inbox unsafe allow 可续期，或改用开了沙盒的 carrier bot`
-        : `[dm-inbox:${larkAppId}] 代答已暂停：承载会话的 bot 没开沙盒（同事私信是不可信输入）。`
-          + '给代答单独配一个开了沙盒的 bot（carrierBot），或临时发 /inbox unsafe allow 显式放行',
+      'sandbox-off',
+      `[dm-inbox:${larkAppId}] 代答已暂停：承载会话的 bot 没开沙盒（同事私信是不可信输入）。`
+        + '给代答单独配一个开了沙盒的 bot（carrierBot），或临时发 /inbox unsafe allow 显式放行',
     );
     return;
   }

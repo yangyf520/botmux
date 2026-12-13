@@ -1016,17 +1016,6 @@ describe('草稿会话安全边界', () => {
     expect(dmSandboxVerdict(undefined, true)).toBe('explicitly-allowed');
     expect(dmSandboxVerdict('off', true)).toBe('explicitly-allowed');
   });
-
-  it('限时放行到期自动回到拒绝，未设期限视为无期限', () => {
-    const now = 1797000000;
-    expect(dmSandboxVerdict('off', true, now + 60, now)).toBe('explicitly-allowed');
-    expect(dmSandboxVerdict('off', true, now, now)).toBe('refused');
-    expect(dmSandboxVerdict('off', true, now - 1, now)).toBe('refused');
-    // 旧配置没有这个字段，升级后不能因此停轮询。
-    expect(dmSandboxVerdict('off', true, undefined, now)).toBe('explicitly-allowed');
-    // 开了沙盒时永远优先判受限，与放行是否到期无关。
-    expect(dmSandboxVerdict(true, true, now - 1, now)).toBe('restricted');
-  });
 });
 
 describe('真人上线即停手', () => {

@@ -12,7 +12,6 @@ const store = vi.hoisted(() => {
     enabled: boolean; whitelist: string[]; denyTopics?: string[];
     quietStartMin?: number; quietEndMin?: number; peerLabels?: Record<string, string>;
     expiresAtSec?: number; pausedPeers?: string[]; allowUnsandboxed?: boolean;
-    unsafeAllowUntilSec?: number;
     remindAfterMin?: number;
   } = { enabled: false, whitelist: [] };
   return {
@@ -631,24 +630,17 @@ describe('私信代答命令', () => {
     expect(store.settings.expiresAtSec).toBe(0);
   });
 
-  it('unsafe 默认拒绝，allow 默认 24 小时、forever 才无期限，deny 撤销', async () => {
+  it('unsafe 默认拒绝，allow 显式放行，deny 撤销', async () => {
     const before = await run('unsafe');
     expect(before.join('\n')).toContain('代答已停轮询');
     await run('unsafe allow');
     expect(store.settings.allowUnsandboxed).toBe(true);
-    const until = store.settings.unsafeAllowUntilSec;
-    expect(typeof until).toBe('number');
-    // 24 小时 ± 1 分钟：到期后自动回拒绝，忘了关的窗口有界。
-    expect(Math.abs((until as number) - Date.now() / 1000 - 24 * 3600)).toBeLessThan(60);
     const allowed = await run('unsafe');
     expect(allowed.join('\n')).toContain('已显式放行');
     store.settings.enabled = true;
     store.settings.whitelist = ['ou_alice'];
     const status = await run('status');
-    expect(status.join('\n')).toContain('会话沙盒');
-    expect(status.join('\n')).toContain('限时放行至');
-    await run('unsafe allow forever');
-    expect(store.settings.unsafeAllowUntilSec).toBe(0);
+    expect(status.join('\n')).toContain('会话沙盒：未开（已放行）');
     await run('unsafe deny');
     expect(store.settings.allowUnsandboxed).toBe(false);
   });

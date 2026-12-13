@@ -176,14 +176,6 @@ describe('dm-agent-reply-store', () => {
     expect(readDmAgentReplySettings({ dataDir: dir })).not.toHaveProperty('allowUnsandboxed');
   });
 
-  it('放行期限随开关落盘，撤销时一起清掉', () => {
-    updateDmAgentReplySettings({ allowUnsandboxed: true, unsafeAllowUntilSec: 1797000000 }, { dataDir: dir });
-    expect(readDmAgentReplySettings({ dataDir: dir }).unsafeAllowUntilSec).toBe(1797000000);
-    // 0 与负数都不落盘：缺字段才是「无期限」，留一个 0 会被读成已到期。
-    updateDmAgentReplySettings({ unsafeAllowUntilSec: 0 }, { dataDir: dir });
-    expect(readDmAgentReplySettings({ dataDir: dir })).not.toHaveProperty('unsafeAllowUntilSec');
-  });
-
   it('remindAfterMin 只认 1–1440 的整数，0 与超界都不落盘', () => {
     updateDmAgentReplySettings({ remindAfterMin: 30 }, { dataDir: dir });
     expect(readDmAgentReplySettings({ dataDir: dir }).remindAfterMin).toBe(30);

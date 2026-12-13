@@ -753,15 +753,10 @@ export function dmManualDropStreak(
 export function dmSandboxVerdict(
   botSandbox: boolean | 'oncall' | 'scratch' | 'off' | undefined,
   allowUnsandboxed: boolean | undefined,
-  /** 放行到期时刻（epoch 秒）。缺省表示无期限——旧配置没有这个字段，不能因为升级就停轮询。 */
-  allowUntilSec?: number,
-  nowSec: number = Math.floor(Date.now() / 1000),
 ): 'restricted' | 'explicitly-allowed' | 'refused' {
   const engaged = botSandbox === true || botSandbox === 'oncall' || botSandbox === 'scratch';
   if (engaged) return 'restricted';
   if (allowUnsandboxed !== true) return 'refused';
-  // 限时放行到期后自动回到「拒绝」：忘了关的窗口有界。
-  if (allowUntilSec !== undefined && allowUntilSec <= nowSec) return 'refused';
   return 'explicitly-allowed';
 }
 

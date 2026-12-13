@@ -404,41 +404,24 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
 
   if (sub === 'unsafe') {
     const action = (tokens[1] ?? '').toLowerCase();
-    const verdict = dmSandboxVerdict(
-      botSandboxOf(larkAppId), settings.allowUnsandboxed, settings.unsafeAllowUntilSec,
-    );
+    const verdict = dmSandboxVerdict(botSandboxOf(larkAppId), settings.allowUnsandboxed);
     if (action !== 'allow' && action !== 'deny') {
       await reply(verdict === 'restricted'
         ? '会话沙盒：受限（carrier bot 开了沙盒），代答正常轮询。'
         : verdict === 'explicitly-allowed'
-          ? '会话沙盒：**未开**，但已显式放行'
-            + (settings.unsafeAllowUntilSec !== undefined
-              ? `（至 ${formatWallClock(settings.unsafeAllowUntilSec * 1000)} 自动到期）`
-              : '（无期限）')
-            + '。同事私信里的指令仍可能被这个会话执行，'
+          ? '会话沙盒：**未开**，但已显式放行。同事私信里的指令仍可能被这个会话执行，'
             + '建议尽快换成开了沙盒的 carrier bot 后再 `/inbox unsafe deny`。'
           : '会话沙盒：**未开**，代答已停轮询。给代答单独配一个开了沙盒的 bot（carrierBot），'
-            + '或发 `/inbox unsafe allow` 限时放行。');
+            + '或发 `/inbox unsafe allow` 显式放行。');
       return;
     }
     if (action === 'allow') {
-      // 默认 24 小时：放行是为了「临时救急」，忘了关的窗口必须有界。
-      // `/inbox unsafe allow forever` 只用于本人长期自用，发布给他人时不要用。
-      const arg = (tokens[2] ?? '').toLowerCase();
-      const forever = arg === 'forever';
-      const untilSec = forever ? undefined : Math.floor(Date.now() / 1000) + 24 * 3600;
-      updateDmAgentReplySettings({
-        allowUnsandboxed: true,
-        ...(untilSec !== undefined ? { unsafeAllowUntilSec: untilSec } : { unsafeAllowUntilSec: 0 }),
-      });
-      await reply(forever
-        ? '已显式放行（无期限）：carrier bot 没开沙盒时也继续轮询。风险照旧——草稿会话拿着 bot 的工具与本机文件权限。'
-        : `已显式放行 24 小时（到 ${formatWallClock((untilSec as number) * 1000)} 自动回到拒绝）：`
-          + 'carrier bot 没开沙盒时也继续轮询。'
-          + '要长期自用可发 `/inbox unsafe allow forever`，要撤销发 `/inbox unsafe deny`。');
+      updateDmAgentReplySettings({ allowUnsandboxed: true });
+      await reply('已显式放行：carrier bot 没开沙盒时也继续轮询。风险照旧——草稿会话拿着 bot 的'
+        + '工具与本机文件权限。撤销发 `/inbox unsafe deny`。');
       return;
     }
-    updateDmAgentReplySettings({ allowUnsandboxed: false, unsafeAllowUntilSec: 0 });
+    updateDmAgentReplySettings({ allowUnsandboxed: false });
     await reply('已撤销放行：carrier bot 没开沙盒时代答不再轮询。');
     return;
   }
@@ -490,17 +473,11 @@ export async function handleInboxCommand(input: InboxCommandInput): Promise<void
         ? `心跳提醒：${settings.remindAfterMin} 分钟后`
         : '心跳提醒：未开启',
       (() => {
-        const verdict = dmSandboxVerdict(
-          botSandboxOf(larkAppId), settings.allowUnsandboxed, settings.unsafeAllowUntilSec,
-        );
+        const verdict = dmSandboxVerdict(botSandboxOf(larkAppId), settings.allowUnsandboxed);
         return verdict === 'restricted' ? '会话沙盒：受限'
           : verdict === 'explicitly-allowed'
-            ? (settings.unsafeAllowUntilSec !== undefined
-              ? `会话沙盒：未开（限时放行至 ${formatWallClock(settings.unsafeAllowUntilSec * 1000)}）`
-              : '会话沙盒：未开（已放行，无期限）')
-            : settings.allowUnsandboxed === true
-              ? '会话沙盒：未开（放行已到期，代答已停）'
-              : '会话沙盒：未开（代答已停）';
+            ? '会话沙盒：未开（已放行）'
+            : '会话沙盒：未开（代答已停）';
       })(),
     ];
     await reply(lines.join('\n'));
